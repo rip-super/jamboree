@@ -1,26 +1,55 @@
-// The module 'vscode' contains the VS Code extensibility API
-// Import the module and reference it with the alias vscode in your code below
-import * as vscode from 'vscode';
+import * as vscode from "vscode";
+import * as Y from "yjs";
+import WebSocket from "ws";
 
-// This method is called when your extension is activated
-// Your extension is activated the very first time the command is executed
 export function activate(context: vscode.ExtensionContext) {
+    const ydoc = new Y.Doc();
+    const ytext = ydoc.getText("file");
+    let applyingRemote = false;
 
-	// Use the console to output diagnostic information (console.log) and errors (console.error)
-	// This line of code will only be executed once when your extension is activated
-	console.log('Congratulations, your extension "jamboree" is now active!');
+    const ws = new WebSocket("ws://localhost:6006/ws");
+    ws.binaryType = "arraybuffer";
 
-	// The command has been defined in the package.json file
-	// Now provide the implementation of the command with registerCommand
-	// The commandId parameter must match the command field in package.json
-	const disposable = vscode.commands.registerCommand('jamboree.helloWorld', () => {
-		// The code you place here will be executed every time your command is executed
-		// Display a message box to the user
-		vscode.window.showInformationMessage('Hello World from jamboree!');
-	});
+    ws.addEventListener("message", (e) => {
+        Y.applyUpdate(ydoc, new Uint8Array(e.data as ArrayBuffer), "remote");
+    });
 
-	context.subscriptions.push(disposable);
+    ydoc.on("update", (update: Uint8Array, origin: unknown) => {
+        if (origin === "remote") return;
+        if (ws.readyState === WebSocket.OPEN) ws.send(update);
+    });
+
+    ytext.observe((_, txn) => {
+        if (txn.local) return;
+        const editor = vscode.window.activeTextEditor;
+        if (!editor) return;
+        applyingRemote = true;
+        const full = new vscode.Range(
+            editor.document.positionAt(0),
+            editor.document.positionAt(editor.document.getText().length),
+        );
+        editor.edit((b) => b.replace(full, ytext.toString()), {
+            undoStopBefore: false,
+            undoStopAfter: false,
+        }).then(() => { applyingRemote = false; });
+    });
+
+    context.subscriptions.push(
+        vscode.workspace.onDidChangeTextDocument((e) => {
+            if (applyingRemote) return;
+            ydoc.transact(() => {
+                for (const change of e.contentChanges) {
+                    if (change.rangeLength > 0) ytext.delete(change.rangeOffset, change.rangeLength);
+                    if (change.text) ytext.insert(change.rangeOffset, change.text);
+                }
+            }, "local");
+        }),
+    );
+
+    ws.addEventListener("open", () =>
+        vscode.window.showInformationMessage("jamboree connected yippee"),
+    );
+    context.subscriptions.push({ dispose: () => ws.close() });
 }
 
-// This method is called when your extension is deactivated
-export function deactivate() {}
+export function deactivate() { }

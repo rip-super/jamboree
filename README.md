@@ -12,3 +12,16 @@ and then run this for the second window: `code --extensionDevelopmentPath="$(pwd
 and then js start typing!!1!11!
 
 *hopefully it works*
+
+alternative command
+
+```
+mkdir -p /tmp/jamA /tmp/jamB
+echo -n "" > /tmp/jamA/test.txt
+echo -n "" > /tmp/jamB/test.txt
+
+npm run compile -w extension
+
+code --extensionDevelopmentPath="$(pwd)/extension" --user-data-dir="/tmp/jam-window-a" --new-window /tmp/jamA
+code --extensionDevelopmentPath="$(pwd)/extension" --user-data-dir="/tmp/jam-window-b" --new-window /tmp/jamB
+```

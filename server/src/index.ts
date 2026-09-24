@@ -6,21 +6,48 @@ import * as Y from "yjs";
 const app = new Hono();
 const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
 
-const doc = new Y.Doc();
+const docs = new Map<string, Y.Doc>();
 const peers = new Set<{ send(d: any): void }>();
 
+function getDoc(path: string): Y.Doc {
+    let doc = docs.get(path);
+    if (!doc) {
+        doc = new Y.Doc();
+        docs.set(path, doc);
+    }
+
+    return doc;
+}
+
 app.get("/ws", upgradeWebSocket(() => ({
-    onOpen: (_e, ws) => {
-        peers.add(ws);
-        const state = Y.encodeStateAsUpdate(doc);
-        if (state.length > 2) ws.send(new Uint8Array(state));
-    },
+    onOpen: (_e, ws) => peers.add(ws),
     onMessage: (e, ws) => {
-        const update = new Uint8Array(e.data as ArrayBuffer);
-        Y.applyUpdate(doc, update);
-        const { from } = Y.parseUpdateMeta(update);
-        console.log("update from clients:", [...from.keys()]);
-        for (const p of peers) if (p !== ws) p.send(e.data);
+        const msg = JSON.parse(e.data.toString());
+
+        if (msg.type === "request_state") {
+            const doc = docs.get(msg.path);
+            if (doc) {
+                const state = Y.encodeStateAsUpdate(doc);
+                if (state.length > 2) {
+                    ws.send(JSON.stringify({
+                        type: "update",
+                        path: msg.path,
+                        update: Buffer.from(state).toString("base64"),
+                    }));
+                }
+            }
+
+            return;
+        }
+
+        if (msg.type === "update") {
+            const update = new Uint8Array(Buffer.from(msg.update, "base64"));
+            const doc = getDoc(msg.path);
+            Y.applyUpdate(doc, update);
+            const { from } = Y.parseUpdateMeta(update);
+            console.log(`update on ${msg.path} from clients:`, [...from.keys()]);
+            for (const p of peers) if (p !== ws) p.send(e.data);
+        }
     },
     onClose: (_e, ws) => peers.delete(ws),
 })));

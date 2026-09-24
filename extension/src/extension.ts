@@ -1,15 +1,49 @@
 import * as vscode from "vscode";
 import * as Y from "yjs";
 import WebSocket from "ws";
+import { minimatch } from "minimatch";
 
 // todo: make actually good
 const IGNORE = ["node_modules", ".git", "dist", "out"];
+const SNAPSHOT_SIZE_LIMIT = 2 * 1024 * 1024;
+const LOCKFILES = ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock", "poetry.lock", "Gemfile.lock", "composer.lock"];
+
+let jamConfig: { snapshot: string[]; local: string[] } = { snapshot: [], local: [] };
+
+function isBinaryContent(bytes: Uint8Array): boolean {
+    const sampleLen = Math.min(bytes.length, 512);
+    for (let i = 0; i < sampleLen; i++) {
+        if (bytes[i] === 0) return true;
+    }
+    return false;
+}
+
+function classify(path: string, bytes: Uint8Array): "live" | "snapshot" {
+    const name = path.split("/").pop() ?? path;
+    if (jamConfig.snapshot.some((pattern) => minimatch(path, pattern))) return "snapshot";
+    if (LOCKFILES.includes(name)) return "snapshot";
+    if (bytes.length > SNAPSHOT_SIZE_LIMIT) return "snapshot";
+    if (isBinaryContent(bytes)) return "snapshot";
+    return "live";
+}
 
 function isIgnored(path: string): boolean {
-    return path.split("/").some((seg) => IGNORE.includes(seg) || seg.startsWith("."));
+    if (path === "jam.json") return false;
+    if (path.split("/").some((seg) => IGNORE.includes(seg) || seg.startsWith("."))) return true;
+    return jamConfig.local.some((pattern) => minimatch(path, pattern));
 }
 
 export function activate(context: vscode.ExtensionContext) {
+    async function loadJamConfig() {
+        try {
+            const bytes = await vscode.workspace.fs.readFile(vscode.Uri.joinPath(folder!.uri, "jam.json"));
+            const parsed = JSON.parse(decoder.decode(bytes));
+            jamConfig = { snapshot: parsed.snapshot ?? [], local: parsed.local ?? [] };
+        } catch {
+            jamConfig = { snapshot: [], local: [] };
+        }
+    }
+
     const folder = vscode.workspace.workspaceFolders?.[0];
     if (!folder) {
         vscode.window.showErrorMessage("jamboree: open a folder first");
@@ -17,6 +51,7 @@ export function activate(context: vscode.ExtensionContext) {
     }
 
     const docs = new Map<string, Y.Doc>();
+    const classification = new Map<string, "live" | "snapshot">();
     const applying = new Map<string, boolean>();
     const applyingDisk = new Set<string>();
     const ws = new WebSocket("ws://localhost:6006/ws");
@@ -39,6 +74,12 @@ export function activate(context: vscode.ExtensionContext) {
 
     function send(msg: unknown) {
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+    }
+
+    async function writeBinaryToDisk(path: string, bytes: Uint8Array) {
+        applyingDisk.add(path);
+        await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(folder!.uri, path), bytes);
+        setTimeout(() => applyingDisk.delete(path), 50);
     }
 
     async function writeToDisk(path: string, content: string) {
@@ -89,29 +130,48 @@ export function activate(context: vscode.ExtensionContext) {
     }
 
     function seedFromEditor(path: string, text: string) {
-        const isNew = !docs.has(path);
+        if (classification.has(path)) return;
+        const bytes = encoder.encode(text);
+        const cls = classify(path, bytes);
+        classification.set(path, cls);
+
+        if (cls === "snapshot") {
+            if (text.length > 0) send({ type: "snapshot", path, content: Buffer.from(bytes).toString("base64") });
+            return;
+        }
+
         const { ydoc, ytext } = getDoc(path);
         if (ytext.length === 0 && text.length > 0) {
             ydoc.transact(() => ytext.insert(0, text), "local");
-        } else if (isNew && text.length === 0) {
+        } else if (text.length === 0) {
             send({ type: "create", path });
         }
     }
 
     async function loadFromDisk(uri: vscode.Uri) {
         const path = relPath(uri);
-        if (!path || isIgnored(path) || docs.has(path)) return;
+        if (!path || isIgnored(path) || classification.has(path)) return;
         try {
             const bytes = await vscode.workspace.fs.readFile(uri);
+            const cls = classify(path, bytes);
+            classification.set(path, cls);
+
+            if (cls === "snapshot") {
+                send({ type: "snapshot", path, content: Buffer.from(bytes).toString("base64") });
+                return;
+            }
+
             const content = decoder.decode(bytes);
             getDoc(path, content);
             if (!content) send({ type: "create", path });
         } catch { }
     }
 
-    vscode.workspace
-        .findFiles(new vscode.RelativePattern(folder, "**/*"), `**/{${IGNORE.join(",")}}/**`)
-        .then((uris) => uris.forEach(loadFromDisk));
+    loadJamConfig().then(() => {
+        vscode.workspace
+            .findFiles(new vscode.RelativePattern(folder, "**/*"), `**/{${IGNORE.join(",")}}/**`)
+            .then((uris) => uris.forEach(loadFromDisk));
+    });
 
     const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, "**/*"));
 
@@ -119,9 +179,21 @@ export function activate(context: vscode.ExtensionContext) {
 
     watcher.onDidChange(async (uri) => {
         const path = relPath(uri);
-        if (!path || isIgnored(path) || applyingDisk.has(path)) return;
-        if (vscode.window.visibleTextEditors.some((e) => relPath(e.document.uri) === path)) return;
+        if (!path) return;
+
+        if (path === "jam.json") await loadJamConfig();
+        if (isIgnored(path) || applyingDisk.has(path)) return;
+
         const bytes = await vscode.workspace.fs.readFile(uri);
+        const cls = classification.get(path) ?? classify(path, bytes);
+        classification.set(path, cls);
+
+        if (cls === "snapshot") {
+            send({ type: "snapshot", path, content: Buffer.from(bytes).toString("base64") });
+            return;
+        }
+
+        if (vscode.window.visibleTextEditors.some((e) => relPath(e.document.uri) === path)) return;
         const text = decoder.decode(bytes);
         const { ydoc, ytext } = getDoc(path);
         if (ytext.toString() !== text) {
@@ -131,8 +203,9 @@ export function activate(context: vscode.ExtensionContext) {
 
     watcher.onDidDelete((uri) => {
         const path = relPath(uri);
-        if (!path || !docs.has(path)) return;
+        if (!path || !classification.has(path)) return;
         docs.delete(path);
+        classification.delete(path);
         send({ type: "delete", path });
     });
 
@@ -140,21 +213,30 @@ export function activate(context: vscode.ExtensionContext) {
 
     ws.addEventListener("message", (e) => {
         const msg = JSON.parse(e.data.toString());
-        if (msg.type === "create" && !docs.has(msg.path)) {
+        if (msg.type === "create" && !classification.has(msg.path)) {
+            classification.set(msg.path, "live");
             getDoc(msg.path);
             writeToDisk(msg.path, "");
         }
 
         if (msg.type === "update") {
+            if (!classification.has(msg.path)) classification.set(msg.path, "live");
             const { ydoc } = getDoc(msg.path);
             Y.applyUpdate(ydoc, new Uint8Array(Buffer.from(msg.update, "base64")), "remote");
         }
 
-        if (msg.type === "delete" && docs.has(msg.path)) {
+        if (msg.type === "delete") {
             docs.delete(msg.path);
+            classification.delete(msg.path);
             applyingDisk.add(msg.path);
             vscode.workspace.fs.delete(vscode.Uri.joinPath(folder.uri, msg.path))
                 .then(() => setTimeout(() => applyingDisk.delete(msg.path), 50));
+        }
+
+        if (msg.type === "snapshot") {
+            classification.set(msg.path, "snapshot");
+            const bytes = new Uint8Array(Buffer.from(msg.content, "base64"));
+            writeBinaryToDisk(msg.path, bytes);
         }
     });
 
@@ -177,6 +259,7 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.workspace.onDidChangeTextDocument((e) => {
             const path = relPath(e.document.uri);
             if (!path || isIgnored(path) || applying.get(path)) return;
+            if (classification.get(path) === "snapshot") return;
             const { ydoc, ytext } = getDoc(path);
             ydoc.transact(() => {
                 for (const change of e.contentChanges) {

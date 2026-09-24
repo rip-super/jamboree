@@ -16,12 +16,5 @@ and then js start typing!!1!11!
 alternative command
 
 ```
-mkdir -p /tmp/jamA /tmp/jamB
-echo -n "" > /tmp/jamA/test.txt
-echo -n "" > /tmp/jamB/test.txt
-
-npm run compile -w extension
-
-code --extensionDevelopmentPath="$(pwd)/extension" --user-data-dir="/tmp/jam-window-a" --new-window /tmp/jamA
-code --extensionDevelopmentPath="$(pwd)/extension" --user-data-dir="/tmp/jam-window-b" --new-window /tmp/jamB
+lsof -ti :6006 | xargs kill && rm -rf /tmp/jamA /tmp/jamB && mkdir -p /tmp/jamA /tmp/jamB && npm run compile -w extension && (npm run dev -w server &) && sleep 1 && code --extensionDevelopmentPath="$(pwd)/extension" --user-data-dir="/tmp/jam-window-a" --new-window /tmp/jamA && code --extensionDevelopmentPath="$(pwd)/extension" --user-data-dir="/tmp/jam-window-b" --new-window /tmp/jamB
 ```

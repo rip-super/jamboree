@@ -40,12 +40,23 @@ app.get("/ws", upgradeWebSocket(() => ({
             return;
         }
 
+        if (msg.type === "create") {
+            getDoc(msg.path);
+            console.log(`created ${msg.path}`);
+            for (const p of peers) if (p !== ws) p.send(e.data);
+        }
+
         if (msg.type === "update") {
             const update = new Uint8Array(Buffer.from(msg.update, "base64"));
             const doc = getDoc(msg.path);
             Y.applyUpdate(doc, update);
             const { from } = Y.parseUpdateMeta(update);
             console.log(`update on ${msg.path} from clients:`, [...from.keys()]);
+            for (const p of peers) if (p !== ws) p.send(e.data);
+        }
+
+        if (msg.type === "delete") {
+            docs.delete(msg.path);
             for (const p of peers) if (p !== ws) p.send(e.data);
         }
     },

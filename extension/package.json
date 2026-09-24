@@ -45,6 +45,7 @@
         "serialize-javascript": "^7.0.6"
     },
     "dependencies": {
+        "ignore": "^5.3.2",
         "minimatch": "^9.0.9",
         "ws": "^8.21.3",
         "yjs": "^13.6.33"

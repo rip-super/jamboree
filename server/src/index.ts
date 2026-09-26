@@ -7,6 +7,7 @@ const app = new Hono();
 const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
 
 const docs = new Map<string, Y.Doc>();
+const snapshots = new Map<string, string>();
 const peers = new Set<{ send(d: any): void }>();
 
 function getDoc(path: string): Y.Doc {
@@ -20,7 +21,17 @@ function getDoc(path: string): Y.Doc {
 }
 
 app.get("/ws", upgradeWebSocket(() => ({
-    onOpen: (_e, ws) => peers.add(ws),
+    onOpen: (_e, ws) => {
+        peers.add(ws);
+        for (const [path, doc] of docs) {
+            const state = Y.encodeStateAsUpdate(doc);
+            ws.send(JSON.stringify({ type: "update", path, update: Buffer.from(state).toString("base64") }));
+        }
+        for (const [path, content] of snapshots) {
+            ws.send(JSON.stringify({ type: "snapshot", path, content }));
+        }
+    },
+
     onMessage: (e, ws) => {
         const msg = JSON.parse(e.data.toString());
 
@@ -54,10 +65,13 @@ app.get("/ws", upgradeWebSocket(() => ({
 
         if (msg.type === "delete") {
             docs.delete(msg.path);
+            snapshots.delete(msg.path);
+            console.log(`deleted ${msg.path}`);
             for (const p of peers) if (p !== ws) p.send(e.data);
         }
 
         if (msg.type === "snapshot") {
+            snapshots.set(msg.path, msg.content);
             console.log(`snapshot ${msg.path}, ${msg.content.length} b64 chars`);
             for (const p of peers) if (p !== ws) p.send(e.data);
         }

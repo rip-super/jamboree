@@ -20,6 +20,7 @@ db.exec(`
     created_at INTEGER NOT NULL
   )
 `);
+
 db.exec(`
   CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
@@ -30,13 +31,26 @@ db.exec(`
 `);
 
 db.exec(`
-  CREATE TABLE IF NOT EXISTS docs (
-    path TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    state BLOB NOT NULL,
-    updated_at INTEGER NOT NULL
+  CREATE TABLE IF NOT EXISTS jams (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    owner_id TEXT NOT NULL REFERENCES users(id),
+    invite_code TEXT UNIQUE NOT NULL,
+    created_at INTEGER NOT NULL
   )
 `);
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS docs (
+    jam_id TEXT NOT NULL REFERENCES jams(id),
+    path TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    state BLOB NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (jam_id, path)
+  )
+`);
+
 db.exec(`
   CREATE TABLE IF NOT EXISTS blobs (
     hash TEXT PRIMARY KEY,
@@ -45,17 +59,21 @@ db.exec(`
     ref_count INTEGER NOT NULL
   )
 `);
+
 db.exec(`
   CREATE TABLE IF NOT EXISTS snapshot_pointers (
-    path TEXT PRIMARY KEY,
+    jam_id TEXT NOT NULL,
+    path TEXT NOT NULL,
     hash TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (jam_id, path)
   )
 `);
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS edit_log (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    jam_id TEXT NOT NULL,
     doc_id TEXT NOT NULL,
     user_id TEXT,
     kind TEXT NOT NULL,
@@ -65,7 +83,7 @@ db.exec(`
   )
 `);
 
-const COLORS = ["#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "356b6c2", "#d19a66"];
+const COLORS = ["#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#d19a66"];
 
 function randomToken(): string {
     return randomBytes(32).toString("hex");
@@ -80,32 +98,42 @@ const getUserById = db.prepare("SELECT id, name, color FROM users WHERE id = ?")
 const getSessionByHash = db.prepare("SELECT user_id FROM sessions WHERE token_hash = ?");
 const touchSession = db.prepare("UPDATE sessions SET last_seen = ? WHERE token_hash = ?");
 
+function userFromRequest(c: { req: { header(name: string): string | undefined } }): { id: string; name: string; color: string } | null {
+    const auth = c.req.header("authorization");
+    const token = auth?.startsWith("Bearer ") ? auth.slice(7) : null;
+    if (!token) return null;
+    const session = getSessionByHash.get(hashToken(token)) as { user_id: string } | undefined;
+    if (!session) return null;
+    touchSession.run(Date.now(), hashToken(token));
+    return (getUserById.get(session.user_id) as { id: string; name: string; color: string } | undefined) ?? null;
+}
+
+const INVITE_ALPHABET = "23456789abcdefghjkmnpqrstuvwxyz";
+
+function randomInviteCode(): string {
+    const part = () => Array.from({ length: 4 }, () => INVITE_ALPHABET[Math.floor(Math.random() * INVITE_ALPHABET.length)]).join("");
+    return `${part()}-${part()}`;
+}
+
+const insertJam = db.prepare("INSERT INTO jams (id, name, owner_id, invite_code, created_at) VALUES (?, ?, ?, ?, ?)");
+const getJamById = db.prepare("SELECT id, name, invite_code FROM jams WHERE id = ?");
+const getJamByCode = db.prepare("SELECT id, name, invite_code FROM jams WHERE invite_code = ?");
+
 const insertLog = db.prepare(
-    "INSERT INTO edit_log (doc_id, user_id, kind, client_meta, payload, ts) VALUES (?, ?, ?, ?, ?, ?)"
+    "INSERT INTO edit_log (jam_id, doc_id, user_id, kind, client_meta, payload, ts) VALUES (?, ?, ?, ?, ?, ?, ?)"
 );
 
-function logEvent(docId: string, kind: string, payload: Buffer | null, clientMeta?: unknown) {
-    insertLog.run(docId, null, kind, clientMeta ? JSON.stringify(clientMeta) : null, payload, Date.now());
+function logEvent(jamId: string, docId: string, kind: string, payload: Buffer | null, clientMeta?: unknown) {
+    insertLog.run(jamId, docId, null, kind, clientMeta ? JSON.stringify(clientMeta) : null, payload, Date.now());
 }
 
 const upsertRow = db.prepare(
-    "INSERT INTO docs (path, kind, state, updated_at) VALUEs (?, ?, ?, /) ON CONFLICT(path) DO UPDATE SET kind=excluded.kind, state=excluded.state, updated_at=excluded.updated_at"
+    "INSERT INTO docs (jam_id, path, kind, state, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(jam_id, path) DO UPDATE SET kind=excluded.kind, state=excluded.state, updated_at=excluded.updated_at"
 );
-const deleteRow = db.prepare("DELETE FROM docs WHERE path = ?");
+const deleteDocRow = db.prepare("DELETE FROM docs WHERE jam_id = ? AND path = ?");
 
-const docs = new Map<string, Y.Doc>();
-
-function getDoc(path: string): Y.Doc {
-    let doc = docs.get(path);
-    if (!doc) {
-        doc = new Y.Doc();
-        docs.set(path, doc);
-    }
-    return doc;
-}
-
-function persistLive(path: string, doc: Y.Doc) {
-    upsertRow.run(path, "live", Buffer.from(Y.encodeStateAsUpdate(doc)), Date.now());
+function persistLive(jamId: string, path: string, doc: Y.Doc) {
+    upsertRow.run(jamId, path, "live", Buffer.from(Y.encodeStateAsUpdate(doc)), Date.now());
 }
 
 const insertOrBumpBlob = db.prepare(
@@ -114,24 +142,22 @@ const insertOrBumpBlob = db.prepare(
 const decrementBlob = db.prepare("UPDATE blobs SET ref_count = ref_count - 1 WHERE hash = ?");
 const deleteEmptyBlob = db.prepare("DELETE FROM blobs WHERE hash = ? AND ref_count <= 0");
 const upsertPointer = db.prepare(
-    "INSERT INTO snapshot_pointers (path, hash, updated_at) VALUES (?, ?, ?) ON CONFLICT(path) DO UPDATE SET hash=excluded.hash, updated_at=excluded.updated_at"
+    "INSERT INTO snapshot_pointers (jam_id, path, hash, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(jam_id, path) DO UPDATE SET hash=excluded.hash, updated_at=excluded.updated_at"
 );
-const getPointer = db.prepare("SELECT hash FROM snapshot_pointers WHERE path = ?");
-const deletePointer = db.prepare("DELETE FROM snapshot_pointers WHERE path = ?");
-
-const snapshots = new Map<string, Buffer>();
+const getPointer = db.prepare("SELECT hash FROM snapshot_pointers WHERE jam_id = ? AND path = ?");
+const deletePointer = db.prepare("DELETE FROM snapshot_pointers WHERE jam_id = ? AND path = ?");
 
 function hashOf(data: Buffer): string {
     return createHash("sha256").update(data).digest("hex");
 }
 
-function storeSnapshot(path: string, content: Buffer) {
+function storeSnapshot(jamId: string, path: string, content: Buffer) {
     const hash = hashOf(content);
-    const oldPointer = getPointer.get(path) as { hash: string } | undefined;
+    const oldPointer = getPointer.get(jamId, path) as { hash: string } | undefined;
     if (oldPointer?.hash === hash) return;
 
     insertOrBumpBlob.run(hash, content, content.length);
-    upsertPointer.run(path, hash, Date.now());
+    upsertPointer.run(jamId, path, hash, Date.now());
 
     if (oldPointer) {
         decrementBlob.run(oldPointer.hash);
@@ -139,25 +165,58 @@ function storeSnapshot(path: string, content: Buffer) {
     }
 }
 
-function removeSnapshot(path: string) {
-    const pointer = getPointer.get(path) as { hash: string } | undefined;
+function removeSnapshot(jamId: string, path: string) {
+    const pointer = getPointer.get(jamId, path) as { hash: string } | undefined;
     if (!pointer) return;
-    deletePointer.run(path);
+    deletePointer.run(jamId, path);
     decrementBlob.run(pointer.hash);
     deleteEmptyBlob.run(pointer.hash);
 }
 
-for (const row of db.prepare("SELECT path, state FROM docs WHERE kind = 'live'").all() as { path: string; state: Buffer }[]) {
-    const doc = new Y.Doc();
-    Y.applyUpdate(doc, row.state);
-    docs.set(row.path, doc);
+interface JamRoom {
+    docs: Map<string, Y.Doc>;
+    snapshots: Map<string, Buffer>;
+    peers: Set<{ send(d: any): void }>;
 }
-for (const row of db.prepare(
-    "SELECT sp.path as path, b.data as data FROM snapshot_pointers sp JOIN blobs b ON b.hash = sp.hash"
-).all() as { path: string; data: Buffer }[]) {
-    snapshots.set(row.path, row.data);
+
+const rooms = new Map<string, JamRoom>();
+
+function loadRoom(jamId: string): JamRoom {
+    let room = rooms.get(jamId);
+    if (room) return room;
+
+    room = { docs: new Map(), snapshots: new Map(), peers: new Set() };
+    for (const row of db.prepare("SELECT path, state FROM docs WHERE jam_id = ? AND kind = 'live'").all(jamId) as { path: string; state: Buffer }[]) {
+        const doc = new Y.Doc();
+        Y.applyUpdate(doc, row.state);
+        room.docs.set(row.path, doc);
+    }
+    for (const row of db.prepare(
+        "SELECT sp.path as path, b.data as data FROM snapshot_pointers sp JOIN blobs b ON b.hash = sp.hash WHERE sp.jam_id = ?"
+    ).all(jamId) as { path: string; data: Buffer }[]) {
+        room.snapshots.set(row.path, row.data);
+    }
+    rooms.set(jamId, room);
+    console.log(`room ${jamId} loaded: ${room.docs.size} live file(s), ${room.snapshots.size} snapshot(s)`);
+    return room;
 }
-console.log(`loaded ${docs.size} live file(s) and ${snapshots.size} snapshot(s) from disk`);
+
+function getDocInRoom(room: JamRoom, path: string): Y.Doc {
+    let doc = room.docs.get(path);
+    if (!doc) {
+        doc = new Y.Doc();
+        room.docs.set(path, doc);
+    }
+    return doc;
+}
+
+function dropRoomIfEmpty(jamId: string) {
+    const room = rooms.get(jamId);
+    if (room && room.peers.size === 0) {
+        rooms.delete(jamId);
+        console.log(`room ${jamId} emptied, dropped from memory`);
+    }
+}
 
 app.post("/auth/guest", async (c) => {
     const body = await c.req.json().catch(() => ({}));
@@ -174,108 +233,144 @@ app.post("/auth/guest", async (c) => {
 });
 
 app.get("/me", (c) => {
-    const auth = c.req.header("authorization");
-    const token = auth?.startsWith("Bearer ") ? auth.slice(7) : null;
-    if (!token) return c.json({ error: "missing token" }, 401);
-
-    const session = getSessionByHash.get(hashToken(token)) as { user_id: string } | undefined;
-    if (!session) return c.json({ error: "invalid token" }, 401);
-    touchSession.run(Date.now(), hashToken(token));
-
-    const user = getUserById.get(session.user_id) as { id: string; name: string; color: string } | undefined;
-    if (!user) return c.json({ error: "user not found" }, 404);
+    const user = userFromRequest(c);
+    if (!user) return c.json({ error: "invalid token" }, 401);
     return c.json(user);
 });
 
-app.get("/stats", (c) => {
-    const live = (db.prepare("SELECT COALESCE(SUM(LENGTH(state)),0) as b FROM docs WHERE kind='live'").get() as { b: number }).b;
-    const snap = (db.prepare("SELECT COALESCE(SUM(stored_bytes),0) as b FROM blobs").get() as { b: number }).b;
-    const log = (db.prepare("SELECT COALESCE(SUM(LENGTH(payload)),0) as b FROM edit_log").get() as { b: number }).b;
-    return c.json({
-        liveFiles: docs.size,
-        snapshotFiles: snapshots.size,
-        liveBytes: live,
-        snapshotBytes: snap,
-        editLogBytes: log,
-        totalBytes: live + snap + log,
-    });
+app.post("/jams", async (c) => {
+    const user = userFromRequest(c);
+    if (!user) return c.json({ error: "invalid token" }, 401);
+
+    const body = await c.req.json().catch(() => ({}));
+    const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : "Untitled Jam";
+    const id = randomBytes(8).toString("hex");
+
+    let inviteCode = randomInviteCode();
+    while (getJamByCode.get(inviteCode)) inviteCode = randomInviteCode();
+
+    insertJam.run(id, name, user.id, inviteCode, Date.now());
+    return c.json({ jamId: id, name, inviteCode });
 });
 
-const peers = new Set<{ send(d: any): void }>();
+app.post("/jams/join", async (c) => {
+    const user = userFromRequest(c);
+    if (!user) return c.json({ error: "invalid token" }, 401);
+
+    const body = await c.req.json().catch(() => ({}));
+    const code = typeof body.code === "string" ? body.code.trim() : "";
+    const jam = getJamByCode.get(code) as { id: string; name: string; invite_code: string } | undefined;
+    if (!jam) return c.json({ error: "invalid invite code" }, 404);
+
+    return c.json({ jamId: jam.id, name: jam.name });
+});
+
+app.get("/jams/:id/stats", (c) => {
+    const jamId = c.req.param("id");
+    const live = (db.prepare("SELECT COALESCE(SUM(LENGTH(state)),0) as b FROM docs WHERE jam_id=? AND kind='live'").get(jamId) as { b: number }).b;
+    const snap = (db.prepare(
+        "SELECT COALESCE(SUM(b.stored_bytes),0) as b FROM snapshot_pointers sp JOIN blobs b ON b.hash = sp.hash WHERE sp.jam_id=?"
+    ).get(jamId) as { b: number }).b;
+    const log = (db.prepare("SELECT COALESCE(SUM(LENGTH(payload)),0) as b FROM edit_log WHERE jam_id=?").get(jamId) as { b: number }).b;
+    const liveFiles = (db.prepare("SELECT COUNT(*) as n FROM docs WHERE jam_id=? AND kind='live'").get(jamId) as { n: number }).n;
+    const snapshotFiles = (db.prepare("SELECT COUNT(*) as n FROM snapshot_pointers WHERE jam_id=?").get(jamId) as { n: number }).n;
+    return c.json({ liveFiles, snapshotFiles, liveBytes: live, snapshotBytes: snap, editLogBytes: log, totalBytes: live + snap + log });
+});
+
+const connectionJam = new Map<object, string>();
 
 app.get("/ws", upgradeWebSocket(() => ({
-    onOpen: (_e, ws) => {
-        peers.add(ws);
-        for (const [path, doc] of docs) {
-            const state = Y.encodeStateAsUpdate(doc);
-            ws.send(JSON.stringify({ type: "update", path, update: Buffer.from(state).toString("base64") }));
-        }
-        for (const [path, content] of snapshots) {
-            ws.send(JSON.stringify({ type: "snapshot", path, content: content.toString("base64") }));
-        }
-    },
+    onOpen: () => { },
 
     onMessage: (e, ws) => {
         const msg = JSON.parse(e.data.toString());
 
+        if (msg.type === "join_jam") {
+            const jam = getJamById.get(msg.jamId) as { id: string; name: string } | undefined;
+            if (!jam) {
+                ws.send(JSON.stringify({ type: "error", code: "no_such_jam", message: "that jam doesn't exist" }));
+                return;
+            }
+            const room = loadRoom(msg.jamId);
+            room.peers.add(ws);
+            connectionJam.set(ws, msg.jamId);
+
+            for (const [path, doc] of room.docs) {
+                const state = Y.encodeStateAsUpdate(doc);
+                ws.send(JSON.stringify({ type: "update", path, update: Buffer.from(state).toString("base64") }));
+            }
+            for (const [path, content] of room.snapshots) {
+                ws.send(JSON.stringify({ type: "snapshot", path, content: content.toString("base64") }));
+            }
+            return;
+        }
+
+        const jamId = connectionJam.get(ws);
+        if (!jamId) return;
+        const room = rooms.get(jamId);
+        if (!room) return;
+
         if (msg.type === "request_state") {
-            const doc = docs.get(msg.path);
+            const doc = room.docs.get(msg.path);
             if (doc) {
                 const state = Y.encodeStateAsUpdate(doc);
                 if (state.length > 2) {
-                    ws.send(JSON.stringify({
-                        type: "update",
-                        path: msg.path,
-                        update: Buffer.from(state).toString("base64"),
-                    }));
+                    ws.send(JSON.stringify({ type: "update", path: msg.path, update: Buffer.from(state).toString("base64") }));
                 }
             }
             return;
         }
 
         if (msg.type === "create") {
-            const doc = getDoc(msg.path);
-            persistLive(msg.path, doc);
-            logEvent(msg.path, "create", null);
-            console.log(`created ${msg.path}`);
-            for (const p of peers) if (p !== ws) p.send(e.data);
+            const doc = getDocInRoom(room, msg.path);
+            persistLive(jamId, msg.path, doc);
+            logEvent(jamId, msg.path, "create", null);
+            console.log(`[${jamId}] created ${msg.path}`);
+            for (const p of room.peers) if (p !== ws) p.send(e.data);
         }
 
         if (msg.type === "update") {
             const update = new Uint8Array(Buffer.from(msg.update, "base64"));
-            const doc = getDoc(msg.path);
+            const doc = getDocInRoom(room, msg.path);
             Y.applyUpdate(doc, update);
-            persistLive(msg.path, doc);
+            persistLive(jamId, msg.path, doc);
             const { from, to } = Y.parseUpdateMeta(update);
-            logEvent(msg.path, "update", Buffer.from(update), {
+            logEvent(jamId, msg.path, "update", Buffer.from(update), {
                 from: Object.fromEntries(from),
                 to: Object.fromEntries(to),
             });
-            console.log(`update on ${msg.path} from clients:`, [...from.keys()]);
-            for (const p of peers) if (p !== ws) p.send(e.data);
+            console.log(`[${jamId}] update on ${msg.path} from clients:`, [...from.keys()]);
+            for (const p of room.peers) if (p !== ws) p.send(e.data);
         }
 
         if (msg.type === "delete") {
-            docs.delete(msg.path);
-            snapshots.delete(msg.path);
-            deleteRow.run(msg.path);
-            removeSnapshot(msg.path);
-            logEvent(msg.path, "delete", null);
-            console.log(`deleted ${msg.path}`);
-            for (const p of peers) if (p !== ws) p.send(e.data);
+            room.docs.delete(msg.path);
+            room.snapshots.delete(msg.path);
+            deleteDocRow.run(jamId, msg.path);
+            removeSnapshot(jamId, msg.path);
+            logEvent(jamId, msg.path, "delete", null);
+            console.log(`[${jamId}] deleted ${msg.path}`);
+            for (const p of room.peers) if (p !== ws) p.send(e.data);
         }
 
         if (msg.type === "snapshot") {
             const content = Buffer.from(msg.content, "base64");
-            storeSnapshot(msg.path, content);
-            snapshots.set(msg.path, content);
-            logEvent(msg.path, "snapshot", content);
-            console.log(`snapshot ${msg.path}, ${msg.content.length} b64 chars`);
-            for (const p of peers) if (p !== ws) p.send(e.data);
+            storeSnapshot(jamId, msg.path, content);
+            room.snapshots.set(msg.path, content);
+            logEvent(jamId, msg.path, "snapshot", content);
+            console.log(`[${jamId}] snapshot ${msg.path}, ${msg.content.length} b64 chars`);
+            for (const p of room.peers) if (p !== ws) p.send(e.data);
         }
     },
 
-    onClose: (_e, ws) => peers.delete(ws),
+    onClose: (_e, ws) => {
+        const jamId = connectionJam.get(ws);
+        connectionJam.delete(ws);
+        if (jamId) {
+            rooms.get(jamId)?.peers.delete(ws);
+            dropRoomIfEmpty(jamId);
+        }
+    },
 })));
 
 const server = serve({ fetch: app.fetch, port: 6006 });

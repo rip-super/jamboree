@@ -3,7 +3,7 @@ import { serve } from "@hono/node-server";
 import { createNodeWebSocket } from "@hono/node-ws";
 import * as Y from "yjs";
 import Database from "better-sqlite3";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 const app = new Hono();
 const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
@@ -22,6 +22,25 @@ const upsertRow = db.prepare(
 );
 const deleteRow = db.prepare("DELETE FROM docs WHERE path = ?");
 
+db.exec(`
+  CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    color TEXT NOT NULL,
+    avatar TEXT,
+    github_id INTEGER UNIQUE,
+    github_login TEXT,
+    created_at INTEGER NOT NULL
+  )
+`);
+db.exec(`
+  CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id),
+    created_at INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL
+  )
+`);
 db.exec(`
   CREATE TABLE IF NOT EXISTS edit_log (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -124,6 +143,49 @@ function getDoc(path: string): Y.Doc {
 function persistLive(path: string, doc: Y.Doc) {
     upsertRow.run(path, "live", Buffer.from(Y.encodeStateAsUpdate(doc)), Date.now());
 }
+
+const COLORS = ["#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#d19a66"];
+
+function randomToken(): string {
+    return randomBytes(32).toString("hex");
+}
+function hashToken(token: string): string {
+    return createHash("sha256").update(token).digest("hex");
+}
+
+const insertUser = db.prepare("INSERT INTO users (id, name, color, created_at) VALUES (?, ?, ?, ?)");
+const insertSession = db.prepare("INSERT INTO sessions (token_hash, user_id, created_at, last_seen) VALUES (?, ?, ?, ?)");
+const getUserById = db.prepare("SELECT id, name, color FROM users WHERE id = ?");
+const getSessionByHash = db.prepare("SELECT user_id FROM sessions WHERE token_hash = ?");
+const touchSession = db.prepare("UPDATE sessions SET last_seen = ? WHERE token_hash = ?");
+
+app.post("/auth/guest", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : "Guest";
+    const id = randomBytes(8).toString("hex");
+    const color = COLORS[Math.floor(Math.random() * COLORS.length)];
+    const now = Date.now();
+    insertUser.run(id, name, color, now);
+
+    const token = randomToken();
+    insertSession.run(hashToken(token), id, now, now);
+
+    return c.json({ userId: id, token, name, color });
+});
+
+app.get("/me", (c) => {
+    const auth = c.req.header("authorization");
+    const token = auth?.startsWith("Bearer ") ? auth.slice(7) : null;
+    if (!token) return c.json({ error: "missing token" }, 401);
+
+    const session = getSessionByHash.get(hashToken(token)) as { user_id: string } | undefined;
+    if (!session) return c.json({ error: "invalid token" }, 401);
+    touchSession.run(Date.now(), hashToken(token));
+
+    const user = getUserById.get(session.user_id) as { id: string; name: string; color: string } | undefined;
+    if (!user) return c.json({ error: "user not found" }, 404);
+    return c.json(user);
+});
 
 app.get("/stats", (c) => {
     const live = (db.prepare("SELECT COALESCE(SUM(LENGTH(state)),0) as b FROM docs WHERE kind='live'").get() as { b: number }).b;

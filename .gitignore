@@ -4,3 +4,4 @@ out/
 *.vsix
 .env*
 server/jamboree.db
+.DS_STORE

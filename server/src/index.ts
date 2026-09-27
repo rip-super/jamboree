@@ -7,20 +7,7 @@ import { createHash, randomBytes } from "node:crypto";
 
 const app = new Hono();
 const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
-
 const db = new Database("jamboree.db");
-db.exec(`
-  CREATE TABLE IF NOT EXISTS docs (
-    path TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    state BLOB NOT NULL,
-    updated_at INTEGER NOT NULL
-  )
-`);
-const upsertRow = db.prepare(
-    "INSERT INTO docs (path, kind, state, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET kind=excluded.kind, state=excluded.state, updated_at=excluded.updated_at"
-);
-const deleteRow = db.prepare("DELETE FROM docs WHERE path = ?");
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS users (
@@ -41,15 +28,13 @@ db.exec(`
     last_seen INTEGER NOT NULL
   )
 `);
+
 db.exec(`
-  CREATE TABLE IF NOT EXISTS edit_log (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    doc_id TEXT NOT NULL,
-    user_id TEXT,
+  CREATE TABLE IF NOT EXISTS docs (
+    path TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
-    client_meta TEXT,
-    payload BLOB,
-    ts INTEGER NOT NULL
+    state BLOB NOT NULL,
+    updated_at INTEGER NOT NULL
   )
 `);
 db.exec(`
@@ -68,9 +53,61 @@ db.exec(`
   )
 `);
 
+db.exec(`
+  CREATE TABLE IF NOT EXISTS edit_log (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    doc_id TEXT NOT NULL,
+    user_id TEXT,
+    kind TEXT NOT NULL,
+    client_meta TEXT,
+    payload BLOB,
+    ts INTEGER NOT NULL
+  )
+`);
+
+const COLORS = ["#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "356b6c2", "#d19a66"];
+
+function randomToken(): string {
+    return randomBytes(32).toString("hex");
+}
+function hashToken(token: string): string {
+    return createHash("sha256").update(token).digest("hex");
+}
+
+const insertUser = db.prepare("INSERT INTO users (id, name, color, created_at) VALUES (?, ?, ?, ?)");
+const insertSession = db.prepare("INSERT INTO sessions (token_hash, user_id, created_at, last_seen) VALUES (?, ?, ?, ?)");
+const getUserById = db.prepare("SELECT id, name, color FROM users WHERE id = ?");
+const getSessionByHash = db.prepare("SELECT user_id FROM sessions WHERE token_hash = ?");
+const touchSession = db.prepare("UPDATE sessions SET last_seen = ? WHERE token_hash = ?");
+
 const insertLog = db.prepare(
     "INSERT INTO edit_log (doc_id, user_id, kind, client_meta, payload, ts) VALUES (?, ?, ?, ?, ?, ?)"
 );
+
+function logEvent(docId: string, kind: string, payload: Buffer | null, clientMeta?: unknown) {
+    insertLog.run(docId, null, kind, clientMeta ? JSON.stringify(clientMeta) : null, payload, Date.now());
+}
+
+const upsertRow = db.prepare(
+    "INSERT INTO docs (path, kind, state, updated_at) VALUEs (?, ?, ?, /) ON CONFLICT(path) DO UPDATE SET kind=excluded.kind, state=excluded.state, updated_at=excluded.updated_at"
+);
+const deleteRow = db.prepare("DELETE FROM docs WHERE path = ?");
+
+const docs = new Map<string, Y.Doc>();
+
+function getDoc(path: string): Y.Doc {
+    let doc = docs.get(path);
+    if (!doc) {
+        doc = new Y.Doc();
+        docs.set(path, doc);
+    }
+    return doc;
+}
+
+function persistLive(path: string, doc: Y.Doc) {
+    upsertRow.run(path, "live", Buffer.from(Y.encodeStateAsUpdate(doc)), Date.now());
+}
+
 const insertOrBumpBlob = db.prepare(
     "INSERT INTO blobs (hash, data, stored_bytes, ref_count) VALUES (?, ?, ?, 1) ON CONFLICT(hash) DO UPDATE SET ref_count = ref_count + 1"
 );
@@ -82,9 +119,7 @@ const upsertPointer = db.prepare(
 const getPointer = db.prepare("SELECT hash FROM snapshot_pointers WHERE path = ?");
 const deletePointer = db.prepare("DELETE FROM snapshot_pointers WHERE path = ?");
 
-function logEvent(docId: string, kind: string, payload: Buffer | null, clientMeta?: unknown) {
-    insertLog.run(docId, null, kind, clientMeta ? JSON.stringify(clientMeta) : null, payload, Date.now());
-}
+const snapshots = new Map<string, Buffer>();
 
 function hashOf(data: Buffer): string {
     return createHash("sha256").update(data).digest("hex");
@@ -112,52 +147,17 @@ function removeSnapshot(path: string) {
     deleteEmptyBlob.run(pointer.hash);
 }
 
-const docs = new Map<string, Y.Doc>();
-const snapshots = new Map<string, Buffer>();
-const peers = new Set<{ send(d: any): void }>();
-
 for (const row of db.prepare("SELECT path, state FROM docs WHERE kind = 'live'").all() as { path: string; state: Buffer }[]) {
     const doc = new Y.Doc();
     Y.applyUpdate(doc, row.state);
     docs.set(row.path, doc);
 }
-
 for (const row of db.prepare(
     "SELECT sp.path as path, b.data as data FROM snapshot_pointers sp JOIN blobs b ON b.hash = sp.hash"
 ).all() as { path: string; data: Buffer }[]) {
     snapshots.set(row.path, row.data);
 }
-
 console.log(`loaded ${docs.size} live file(s) and ${snapshots.size} snapshot(s) from disk`);
-
-function getDoc(path: string): Y.Doc {
-    let doc = docs.get(path);
-    if (!doc) {
-        doc = new Y.Doc();
-        docs.set(path, doc);
-    }
-
-    return doc;
-}
-
-function persistLive(path: string, doc: Y.Doc) {
-    upsertRow.run(path, "live", Buffer.from(Y.encodeStateAsUpdate(doc)), Date.now());
-}
-
-const COLORS = ["#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#d19a66"];
-
-function randomToken(): string {
-    return randomBytes(32).toString("hex");
-}
-function hashToken(token: string): string {
-    return createHash("sha256").update(token).digest("hex");
-}
-
-const insertUser = db.prepare("INSERT INTO users (id, name, color, created_at) VALUES (?, ?, ?, ?)");
-const insertSession = db.prepare("INSERT INTO sessions (token_hash, user_id, created_at, last_seen) VALUES (?, ?, ?, ?)");
-const getUserById = db.prepare("SELECT id, name, color FROM users WHERE id = ?");
-const getSessionByHash = db.prepare("SELECT user_id FROM sessions WHERE token_hash = ?");
-const touchSession = db.prepare("UPDATE sessions SET last_seen = ? WHERE token_hash = ?");
 
 app.post("/auth/guest", async (c) => {
     const body = await c.req.json().catch(() => ({}));
@@ -201,6 +201,8 @@ app.get("/stats", (c) => {
     });
 });
 
+const peers = new Set<{ send(d: any): void }>();
+
 app.get("/ws", upgradeWebSocket(() => ({
     onOpen: (_e, ws) => {
         peers.add(ws);
@@ -228,7 +230,6 @@ app.get("/ws", upgradeWebSocket(() => ({
                     }));
                 }
             }
-
             return;
         }
 
@@ -250,6 +251,7 @@ app.get("/ws", upgradeWebSocket(() => ({
                 from: Object.fromEntries(from),
                 to: Object.fromEntries(to),
             });
+            console.log(`update on ${msg.path} from clients:`, [...from.keys()]);
             for (const p of peers) if (p !== ws) p.send(e.data);
         }
 

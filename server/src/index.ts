@@ -302,6 +302,7 @@ app.get("/ws", upgradeWebSocket(() => ({
             for (const [path, content] of room.snapshots) {
                 ws.send(JSON.stringify({ type: "snapshot", path, content: content.toString("base64") }));
             }
+            ws.send(JSON.stringify({ type: "synced" }));
             return;
         }
 

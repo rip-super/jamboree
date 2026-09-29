@@ -12,8 +12,26 @@ const BINDINGS_KEY = "jamboree.bindings";
 
 const SNAPSHOT_SIZE_LIMIT = 2 * 1024 * 1024;
 
-const IGNORE = ["node_modules", ".git", ".vscode"];
+const IGNORE = ["node_modules", ".git", ".vscode", ".jamboree"];
 let gitignore = ignoreLib();
+
+const CONFLICTS_DIR = ".jamboree/conflicts";
+const MISSING = "\u2205";
+const SYNC_BASE_KEY = "jamboree.syncBase";
+
+function hashBytes(bytes: Uint8Array): string {
+    return createHash("sha256").update(bytes).digest("hex");
+}
+
+function getBaseline(context: vscode.ExtensionContext, jamId: string): Record<string, string> {
+    const all = context.globalState.get<Record<string, Record<string, string>>>(SYNC_BASE_KEY, {});
+    return { ...(all[jamId] ?? {}) };
+}
+
+function setBaseline(context: vscode.ExtensionContext, jamId: string, baseline: Record<string, string>) {
+    const all = context.globalState.get<Record<string, Record<string, string>>>(SYNC_BASE_KEY, {});
+    return context.globalState.update(SYNC_BASE_KEY, { ...all, [jamId]: baseline });
+}
 
 const LOCKFILES = [
     "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb",
@@ -91,18 +109,34 @@ function isIgnored(path: string): boolean {
     return jamConfig.local.some((pattern) => minimatch(path, pattern));
 }
 
-function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, onJamGone: () => void): vscode.Disposable {
+function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vscode.ExtensionContext, onJamGone: () => void): vscode.Disposable {
     const docs = new Map<string, Y.Doc>();
     const classification = new Map<string, "live" | "snapshot">();
     const applying = new Map<string, boolean>();
     const applyingDisk = new Set<string>();
     const lastSnapshotHash = new Map<string, string>();
+    const suppressDiskWrite = new Set<string>();
     const saveTimers = new Map<string, NodeJS.Timeout>();
     const disposables: vscode.Disposable[] = [];
     const encoder = new TextEncoder();
     const decoder = new TextDecoder();
     let stopped = false;
-    let watching = false;
+    let reconciled = false;
+
+    const catchup = new Map<string, { kind: "live" | "snapshot"; bytes: Uint8Array; rawUpdate?: Uint8Array }>();
+
+    const liveBaseline: Record<string, string> = getBaseline(context, jam.jamId);
+    let baselineFlushTimer: NodeJS.Timeout | undefined;
+    function touchBaseline(path: string, hash: string | null) {
+        if (hash === null) delete liveBaseline[path];
+        else liveBaseline[path] = hash;
+        clearTimeout(baselineFlushTimer);
+        baselineFlushTimer = setTimeout(() => setBaseline(context, jam.jamId, liveBaseline), 500);
+    }
+    function flushBaselineNow() {
+        clearTimeout(baselineFlushTimer);
+        return setBaseline(context, jam.jamId, liveBaseline);
+    }
 
     jamConfig = { snapshot: [], local: [] };
     gitignore = ignoreLib();
@@ -146,9 +180,10 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, onJamGone: (
     }
 
     function sendSnapshot(path: string, bytes: Uint8Array) {
-        const hash = createHash("sha256").update(bytes).digest("hex");
+        const hash = hashBytes(bytes);
         if (lastSnapshotHash.get(path) === hash) return;
         lastSnapshotHash.set(path, hash);
+        touchBaseline(path, hash);
         send({ type: "snapshot", path, content: Buffer.from(bytes).toString("base64") });
     }
 
@@ -183,7 +218,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, onJamGone: (
             });
     }
 
-    function getDoc(path: string, seedContent?: string): { ydoc: Y.Doc; ytext: Y.Text } {
+    function getDoc(path: string, seedContent?: string, skipRequestState = false): { ydoc: Y.Doc; ytext: Y.Text } {
         let ydoc = docs.get(path);
         if (!ydoc) {
             ydoc = new Y.Doc();
@@ -196,13 +231,21 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, onJamGone: (
             });
 
             ytext.observe((_, txn) => {
-                if (!txn.local) applyToEditor(path, ytext.toString());
+                const text = ytext.toString();
+                touchBaseline(path, hashBytes(encoder.encode(text)));
+                if (!txn.local && !suppressDiskWrite.has(path)) applyToEditor(path, text);
             });
 
             if (seedContent) ydoc.transact(() => ytext.insert(0, seedContent), "local");
-            send({ type: "request_state", path });
+            if (!skipRequestState) send({ type: "request_state", path });
         }
         return { ydoc, ytext: ydoc.getText("content") };
+    }
+
+    function applyKnownUpdate(path: string, rawUpdate: Uint8Array): { ydoc: Y.Doc; ytext: Y.Text } {
+        const { ydoc, ytext } = getDoc(path, undefined, true);
+        Y.applyUpdate(ydoc, rawUpdate, "remote");
+        return { ydoc, ytext };
     }
 
     function seedFromEditor(path: string, text: string) {
@@ -220,6 +263,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, onJamGone: (
         if (ytext.length === 0 && text.length > 0) {
             ydoc.transact(() => ytext.insert(0, text), "local");
         } else if (text.length === 0) {
+            touchBaseline(path, hashBytes(new Uint8Array()));
             send({ type: "create", path });
         }
     }
@@ -243,22 +287,132 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, onJamGone: (
 
             const content = decoder.decode(bytes);
             getDoc(path, content);
-            if (!content) send({ type: "create", path });
+            if (!content) {
+                touchBaseline(path, hashBytes(new Uint8Array()));
+                send({ type: "create", path });
+            }
         } catch { }
     }
 
-    async function startWatching() {
+    async function reconcile() {
         await Promise.all([loadJamConfig(), loadGitignore()]);
+        if (stopped) return;
+
+        const localUris = await vscode.workspace.findFiles(
+            new vscode.RelativePattern(folder, "**/*"),
+            `**/{${IGNORE.join(",")}}/**`,
+        );
+        const localBytes = new Map<string, Uint8Array>();
+        for (const uri of localUris) {
+            const path = relPath(uri);
+            if (!path || isIgnored(path)) continue;
+            try { localBytes.set(path, await vscode.workspace.fs.readFile(uri)); } catch { }
+        }
+
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        let conflicts = 0;
+
+        async function saveConflictCopy(path: string, bytes: Uint8Array) {
+            conflicts++;
+            await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(folder.uri, CONFLICTS_DIR, stamp, path), bytes);
+        }
+        function acceptRemote(path: string, remote: { kind: "live" | "snapshot"; bytes: Uint8Array; rawUpdate?: Uint8Array }) {
+            classification.set(path, remote.kind);
+            if (remote.kind === "snapshot") {
+                lastSnapshotHash.set(path, hashBytes(remote.bytes));
+                writeBinaryToDisk(path, remote.bytes);
+            } else {
+                const { ytext } = applyKnownUpdate(path, remote.rawUpdate!);
+                if (ytext.length === 0) writeToDisk(path, "");
+            }
+            liveBaseline[path] = hashBytes(remote.bytes);
+        }
+        function keepLocalAndUpload(path: string, bytes: Uint8Array, remote?: { rawUpdate?: Uint8Array }) {
+            const cls = classify(path, bytes);
+            classification.set(path, cls);
+
+            if (cls === "snapshot") {
+                sendSnapshot(path, bytes);
+                liveBaseline[path] = hashBytes(bytes);
+                return;
+            }
+
+            if (remote?.rawUpdate) {
+                const { ydoc, ytext } = getDoc(path, undefined, true);
+                suppressDiskWrite.add(path);
+                Y.applyUpdate(ydoc, remote.rawUpdate, "remote");
+                suppressDiskWrite.delete(path);
+                if (bytes.length === 0) {
+                    if (ytext.length > 0) ydoc.transact(() => ytext.delete(0, ytext.length), "local");
+                } else {
+                    ydoc.transact(() => { ytext.delete(0, ytext.length); ytext.insert(0, decoder.decode(bytes)); }, "local");
+                }
+            } else if (bytes.length === 0) {
+                getDoc(path, undefined, true);
+                send({ type: "create", path });
+            } else {
+                getDoc(path, decoder.decode(bytes), true);
+            }
+            liveBaseline[path] = hashBytes(bytes);
+        }
+
+        const allPaths = new Set([...localBytes.keys(), ...catchup.keys(), ...Object.keys(liveBaseline)]);
+        for (const path of allPaths) {
+            if (isIgnored(path)) continue;
+            const baselineHash = liveBaseline[path];
+            const local = localBytes.get(path);
+            const remote = catchup.get(path);
+            const hasBaseline = baselineHash !== undefined;
+            const localHash = local ? hashBytes(local) : MISSING;
+            const remoteHash = remote ? hashBytes(remote.bytes) : MISSING;
+
+            if (!hasBaseline && !local && remote) { acceptRemote(path, remote); continue; }
+            if (!hasBaseline && local && !remote) { keepLocalAndUpload(path, local); continue; }
+            if (!hasBaseline && local && remote) {
+                if (localHash === remoteHash) { liveBaseline[path] = remoteHash; continue; }
+                await saveConflictCopy(path, local);
+                acceptRemote(path, remote);
+                continue;
+            }
+            if (hasBaseline && !local && !remote) { delete liveBaseline[path]; continue; }
+            if (hasBaseline && !local && remote) {
+                if (remoteHash === baselineHash) send({ type: "delete", path });
+                else acceptRemote(path, remote);
+                continue;
+            }
+            if (hasBaseline && local && !remote) {
+                if (localHash !== baselineHash) await saveConflictCopy(path, local);
+                classification.delete(path);
+                docs.delete(path);
+                delete liveBaseline[path];
+                await vscode.workspace.fs.delete(vscode.Uri.joinPath(folder.uri, path));
+                continue;
+            }
+            if (localHash === baselineHash && remoteHash === baselineHash) continue;
+            if (localHash === baselineHash) { acceptRemote(path, remote!); continue; }
+            if (remoteHash === baselineHash) { keepLocalAndUpload(path, local!, remote); continue; }
+            if (localHash === remoteHash) { liveBaseline[path] = remoteHash; continue; }
+            await saveConflictCopy(path, local!);
+            acceptRemote(path, remote!);
+        }
+
+        catchup.clear();
+        await flushBaselineNow();
+        if (conflicts > 0) {
+            vscode.window.showWarningMessage(
+                `jamboree: ${conflicts} file(s) changed here and in the jam while you were apart. ` +
+                `Your version${conflicts === 1 ? " is" : "s are"} saved under ${CONFLICTS_DIR}/${stamp}/, and the jam's version is now live.`,
+            );
+        }
+    }
+
+    async function startWatching() {
         if (stopped) return;
 
         for (const editor of vscode.window.visibleTextEditors) {
             const path = relPath(editor.document.uri);
             if (path) seedFromEditor(path, editor.document.getText());
         }
-
-        vscode.workspace
-            .findFiles(new vscode.RelativePattern(folder, "**/*"), `**/{${IGNORE.join(",")}}/**`)
-            .then((uris) => uris.forEach(loadFromDisk));
 
         const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, "**/*"));
 
@@ -300,6 +454,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, onJamGone: (
             docs.delete(path);
             classification.delete(path);
             lastSnapshotHash.delete(path);
+            touchBaseline(path, null);
             send({ type: "delete", path });
         });
 
@@ -328,18 +483,32 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, onJamGone: (
     ws.addEventListener("message", (e) => {
         const msg = JSON.parse(e.data.toString());
 
-        if (msg.type === "synced" && !watching) {
-            watching = true;
-            startWatching();
+        if (msg.type === "synced" && !reconciled) {
+            reconciled = true;
+            reconcile().then(startWatching);
+            return;
         }
 
         if (msg.type === "error" && msg.code === "no_such_jam") {
             onJamGone();
         }
 
+        if (!reconciled && msg.type === "update") {
+            const rawUpdate = new Uint8Array(Buffer.from(msg.update, "base64"));
+            const scratch = new Y.Doc();
+            Y.applyUpdate(scratch, rawUpdate);
+            catchup.set(msg.path, { kind: "live", bytes: encoder.encode(scratch.getText("content").toString()), rawUpdate });
+            return;
+        }
+        if (!reconciled && msg.type === "snapshot") {
+            catchup.set(msg.path, { kind: "snapshot", bytes: new Uint8Array(Buffer.from(msg.content, "base64")) });
+            return;
+        }
+
         if (msg.type === "create" && !classification.has(msg.path)) {
             classification.set(msg.path, "live");
             getDoc(msg.path);
+            touchBaseline(msg.path, hashBytes(new Uint8Array()));
             writeToDisk(msg.path, "");
         }
 
@@ -355,6 +524,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, onJamGone: (
             docs.delete(msg.path);
             classification.delete(msg.path);
             lastSnapshotHash.delete(msg.path);
+            touchBaseline(msg.path, null);
             applyingDisk.add(msg.path);
             vscode.workspace.fs.delete(vscode.Uri.joinPath(folder.uri, msg.path))
                 .then(() => setTimeout(() => applyingDisk.delete(msg.path), 50));
@@ -363,7 +533,9 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, onJamGone: (
         if (msg.type === "snapshot") {
             classification.set(msg.path, "snapshot");
             const bytes = new Uint8Array(Buffer.from(msg.content, "base64"));
-            lastSnapshotHash.set(msg.path, createHash("sha256").update(bytes).digest("hex"));
+            const hash = hashBytes(bytes);
+            lastSnapshotHash.set(msg.path, hash);
+            touchBaseline(msg.path, hash);
             writeBinaryToDisk(msg.path, bytes);
         }
     });
@@ -383,6 +555,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, onJamGone: (
             stopped = true;
             for (const timer of saveTimers.values()) clearTimeout(timer);
             for (const d of disposables) d.dispose();
+            flushBaselineNow();
             ws.close();
         },
     };
@@ -422,7 +595,7 @@ export function activate(context: vscode.ExtensionContext) {
     function begin(folder: vscode.WorkspaceFolder, binding: JamBinding) {
         current = binding;
         setBinding(folder.uri.fsPath, binding);
-        session = startSync(folder, binding, () => {
+        session = startSync(folder, binding, context, () => {
             session?.dispose();
             session = null;
             current = null;

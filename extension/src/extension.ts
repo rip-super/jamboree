@@ -109,7 +109,7 @@ function isIgnored(path: string): boolean {
     return jamConfig.local.some((pattern) => minimatch(path, pattern));
 }
 
-function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vscode.ExtensionContext, onJamGone: () => void): vscode.Disposable {
+function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vscode.ExtensionContext, token: string, onJamGone: () => void): vscode.Disposable {
     const docs = new Map<string, Y.Doc>();
     const classification = new Map<string, "live" | "snapshot">();
     const applying = new Map<string, boolean>();
@@ -551,7 +551,10 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         }
     });
 
-    ws.addEventListener("open", () => send({ type: "join_jam", jamId: jam.jamId }));
+    ws.addEventListener("open", () => {
+        send({ type: "auth", token });
+        send({ type: "join_jam", jamId: jam.jamId });
+    });
 
     ws.addEventListener("error", () => {
         if (!stopped) vscode.window.showErrorMessage("jamboree: couldn't reach the server");
@@ -610,10 +613,11 @@ export function activate(context: vscode.ExtensionContext) {
         return context.globalState.update(BINDINGS_KEY, all);
     }
 
-    function begin(folder: vscode.WorkspaceFolder, binding: JamBinding) {
+    async function begin(folder: vscode.WorkspaceFolder, binding: JamBinding) {
+        const me = await getIdentity();
         current = binding;
         setBinding(folder.uri.fsPath, binding);
-        session = startSync(folder, binding, context, () => {
+        session = startSync(folder, binding, context, me.token, () => {
             session?.dispose();
             session = null;
             current = null;
@@ -657,7 +661,7 @@ export function activate(context: vscode.ExtensionContext) {
                 const res = await api("/jams", { name });
                 if (!res.ok) throw new Error(`server said ${res.status}`);
                 const jam = await res.json() as { jamId: string; name: string; inviteCode: string };
-                begin(folder, { jamId: jam.jamId, name: jam.name, inviteCode: jam.inviteCode });
+                await begin(folder, { jamId: jam.jamId, name: jam.name, inviteCode: jam.inviteCode });
                 vscode.window.showInformationMessage(`Jam "${jam.name}" created. Invite code: ${jam.inviteCode}`, "Copy Code")
                     .then((pick) => { if (pick) vscode.env.clipboard.writeText(jam.inviteCode); });
             } catch (err) {
@@ -697,7 +701,7 @@ export function activate(context: vscode.ExtensionContext) {
                     if (ok !== "Join Anyway") return;
                 }
 
-                begin(folder, { jamId: jam.jamId, name: jam.name, inviteCode: code.trim() });
+                await begin(folder, { jamId: jam.jamId, name: jam.name, inviteCode: code.trim() });
             } catch (err) {
                 vscode.window.showErrorMessage(`jamboree: couldn't join the jam (${err})`);
             }
@@ -730,7 +734,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     if (folder) {
         const saved = getBindings()[folder.uri.fsPath];
-        if (saved) begin(folder, saved);
+        if (saved) begin(folder, saved).catch(() => { });
     }
 }
 

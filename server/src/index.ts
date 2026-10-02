@@ -156,8 +156,8 @@ const insertLog = db.prepare(
     "INSERT INTO edit_log (jam_id, doc_id, user_id, kind, client_meta, payload, ts) VALUES (?, ?, ?, ?, ?, ?, ?)"
 );
 
-function logEvent(jamId: string, docId: string, kind: string, payload: Buffer | null, clientMeta?: unknown) {
-    insertLog.run(jamId, docId, null, kind, clientMeta ? JSON.stringify(clientMeta) : null, payload, Date.now());
+function logEvent(jamId: string, docId: string, userId: string | null, kind: string, payload: Buffer | null, clientMeta?: unknown) {
+    insertLog.run(jamId, docId, userId, kind, clientMeta ? JSON.stringify(clientMeta) : null, payload, Date.now());
 }
 
 const upsertRow = db.prepare(
@@ -394,12 +394,25 @@ app.get("/ws", upgradeWebSocket(() => ({
     onMessage: (e, ws) => {
         const msg = JSON.parse(e.data.toString());
 
+        if (msg.type === "auth") {
+            const user = userFromToken(msg.token);
+            if (!user) {
+                ws.send(JSON.stringify({ type: "error", code: "unauthorized", message: "invalid session token" }));
+                return;
+            }
+            connectionUser.set(ws, user);
+            return;
+        }
+
+        const me = connectionUser.get(ws);
+
         if (msg.type === "join_jam") {
             const jam = getJamById.get(msg.jamId) as { id: string; name: string } | undefined;
             if (!jam) {
                 ws.send(JSON.stringify({ type: "error", code: "no_such_jam", message: "that jam doesn't exist" }));
                 return;
             }
+            insertMember.run(jam.id, me?.id, "editor", Date.now());
             const room = loadRoom(msg.jamId);
             room.peers.add(ws);
             connectionJam.set(ws, msg.jamId);
@@ -412,11 +425,12 @@ app.get("/ws", upgradeWebSocket(() => ({
                 ws.send(JSON.stringify({ type: "snapshot", path, content: content.toString("base64") }));
             }
             ws.send(JSON.stringify({ type: "synced" }));
+            broadcastPresence(room);
             return;
         }
 
         const jamId = connectionJam.get(ws);
-        if (!jamId) return;
+        if (!jamId || !me) return;
         const room = rooms.get(jamId);
         if (!room) return;
 
@@ -434,7 +448,7 @@ app.get("/ws", upgradeWebSocket(() => ({
         if (msg.type === "create") {
             const doc = getDocInRoom(room, msg.path);
             persistLive(jamId, msg.path, doc);
-            logEvent(jamId, msg.path, "create", null);
+            logEvent(jamId, msg.path, me.id, "create", null);
             console.log(`[${jamId}] created ${msg.path}`);
             for (const p of room.peers) if (p !== ws) p.send(e.data);
         }
@@ -445,7 +459,7 @@ app.get("/ws", upgradeWebSocket(() => ({
             Y.applyUpdate(doc, update);
             persistLive(jamId, msg.path, doc);
             const { from, to } = Y.parseUpdateMeta(update);
-            logEvent(jamId, msg.path, "update", Buffer.from(update), {
+            logEvent(jamId, msg.path, me.id, "update", Buffer.from(update), {
                 from: Object.fromEntries(from),
                 to: Object.fromEntries(to),
             });
@@ -458,7 +472,7 @@ app.get("/ws", upgradeWebSocket(() => ({
             room.snapshots.delete(msg.path);
             deleteDocRow.run(jamId, msg.path);
             removeSnapshot(jamId, msg.path);
-            logEvent(jamId, msg.path, "delete", null);
+            logEvent(jamId, msg.path, me.id, "delete", null);
             console.log(`[${jamId}] deleted ${msg.path}`);
             for (const p of room.peers) if (p !== ws) p.send(e.data);
         }
@@ -467,7 +481,7 @@ app.get("/ws", upgradeWebSocket(() => ({
             const content = Buffer.from(msg.content, "base64");
             storeSnapshot(jamId, msg.path, content);
             room.snapshots.set(msg.path, content);
-            logEvent(jamId, msg.path, "snapshot", content);
+            logEvent(jamId, msg.path, me.id, "snapshot", content);
             console.log(`[${jamId}] snapshot ${msg.path}, ${msg.content.length} b64 chars`);
             for (const p of room.peers) if (p !== ws) p.send(e.data);
         }
@@ -476,8 +490,13 @@ app.get("/ws", upgradeWebSocket(() => ({
     onClose: (_e, ws) => {
         const jamId = connectionJam.get(ws);
         connectionJam.delete(ws);
+        connectionUser.delete(ws);
         if (jamId) {
-            rooms.get(jamId)?.peers.delete(ws);
+            const room = rooms.get(jamId);
+            if (room) {
+                room.peers.delete(ws);
+                broadcastPresence(room);
+            }
             dropRoomIfEmpty(jamId);
         }
     },

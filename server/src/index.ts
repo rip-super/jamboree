@@ -10,77 +10,89 @@ const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
 const db = new Database("jamboree.db");
 
 db.exec(`
-  CREATE TABLE IF NOT EXISTS users (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    color TEXT NOT NULL,
-    avatar TEXT,
-    github_id INTEGER UNIQUE,
-    github_login TEXT,
-    created_at INTEGER NOT NULL
-  )
+    CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        color TEXT NOT NULL,
+        avatar TEXT,
+        github_id INTEGER UNIQUE,
+        github_login TEXT,
+        created_at INTEGER NOT NULL
+    )
 `);
 
 db.exec(`
-  CREATE TABLE IF NOT EXISTS sessions (
-    token_hash TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL REFERENCES users(id),
-    created_at INTEGER NOT NULL,
-    last_seen INTEGER NOT NULL
-  )
+    CREATE TABLE IF NOT EXISTS sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id),
+        created_at INTEGER NOT NULL,
+        last_seen INTEGER NOT NULL
+    )
 `);
 
 db.exec(`
-  CREATE TABLE IF NOT EXISTS jams (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    owner_id TEXT NOT NULL REFERENCES users(id),
-    invite_code TEXT UNIQUE NOT NULL,
-    created_at INTEGER NOT NULL
-  )
+    CREATE TABLE IF NOT EXISTS jams (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        owner_id TEXT NOT NULL REFERENCES users(id),
+        invite_code TEXT UNIQUE NOT NULL,
+        created_at INTEGER NOT NULL
+    )
 `);
 
 db.exec(`
-  CREATE TABLE IF NOT EXISTS docs (
-    jam_id TEXT NOT NULL REFERENCES jams(id),
-    path TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    state BLOB NOT NULL,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (jam_id, path)
-  )
+    CREATE TABLE IF NOT EXISTS members (
+        jam_id TEXT NOT NULL REFERENCES jams(id),
+        user_id TEXT NOT NULL REFERENCES users(id),
+        role TEXT NOT NULL,
+        joined_at INTEGER NOT NULL,
+        PRIMARY KEY (jam_id, user_id)
+    )
+`);
+
+db.exec(`INSERT OR IGNORE INTO members (jam_id, user_id, role, joined_at) SELECT id, owner_id, 'owner', created_at FROM jams`);
+
+db.exec(`
+    CREATE TABLE IF NOT EXISTS docs (
+        jam_id TEXT NOT NULL REFERENCES jams(id),
+        path TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        state BLOB NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (jam_id, path)
+    )
 `);
 
 db.exec(`
-  CREATE TABLE IF NOT EXISTS blobs (
-    hash TEXT PRIMARY KEY,
-    data BLOB NOT NULL,
-    stored_bytes INTEGER NOT NULL,
-    ref_count INTEGER NOT NULL
-  )
+    CREATE TABLE IF NOT EXISTS blobs (
+        hash TEXT PRIMARY KEY,
+        data BLOB NOT NULL,
+        stored_bytes INTEGER NOT NULL,
+        ref_count INTEGER NOT NULL
+    )
 `);
 
 db.exec(`
-  CREATE TABLE IF NOT EXISTS snapshot_pointers (
-    jam_id TEXT NOT NULL,
-    path TEXT NOT NULL,
-    hash TEXT NOT NULL,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (jam_id, path)
-  )
+    CREATE TABLE IF NOT EXISTS snapshot_pointers (
+        jam_id TEXT NOT NULL,
+        path TEXT NOT NULL,
+        hash TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (jam_id, path)
+    )
 `);
 
 db.exec(`
-  CREATE TABLE IF NOT EXISTS edit_log (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    jam_id TEXT NOT NULL,
-    doc_id TEXT NOT NULL,
-    user_id TEXT,
-    kind TEXT NOT NULL,
-    client_meta TEXT,
-    payload BLOB,
-    ts INTEGER NOT NULL
-  )
+    CREATE TABLE IF NOT EXISTS edit_log (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        jam_id TEXT NOT NULL,
+        doc_id TEXT NOT NULL,
+        user_id TEXT,
+        kind TEXT NOT NULL,
+        client_meta TEXT,
+        payload BLOB,
+        ts INTEGER NOT NULL
+    )
 `);
 
 const COLORS = ["#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#d19a66"];
@@ -95,17 +107,30 @@ function hashToken(token: string): string {
 const insertUser = db.prepare("INSERT INTO users (id, name, color, created_at) VALUES (?, ?, ?, ?)");
 const insertSession = db.prepare("INSERT INTO sessions (token_hash, user_id, created_at, last_seen) VALUES (?, ?, ?, ?)");
 const getUserById = db.prepare("SELECT id, name, color FROM users WHERE id = ?");
+const updateUser = db.prepare("UPDATE users SET name = ?, color = ?, avatar = ? WHERE id = ?");
+
+interface User { id: string; name: string; color: string; avatar: string | null };
 const getSessionByHash = db.prepare("SELECT user_id FROM sessions WHERE token_hash = ?");
 const touchSession = db.prepare("UPDATE sessions SET last_seen = ? WHERE token_hash = ?");
 
-function userFromRequest(c: { req: { header(name: string): string | undefined } }): { id: string; name: string; color: string } | null {
-    const auth = c.req.header("authorization");
-    const token = auth?.startsWith("Bearer ") ? auth.slice(7) : null;
+function userFromToken(token: string | null | undefined): User | null {
     if (!token) return null;
     const session = getSessionByHash.get(hashToken(token)) as { user_id: string } | undefined;
     if (!session) return null;
     touchSession.run(Date.now(), hashToken(token));
-    return (getUserById.get(session.user_id) as { id: string; name: string; color: string } | undefined) ?? null;
+    return (getUserById.get(session.user_id) as User | undefined) ?? null;
+}
+
+function userFromRequest(c: { req: { header(name: string): string | undefined } }): User | null {
+    const auth = c.req.header("authorization");
+    return userFromToken(auth?.startsWith("Bearer ") ? auth.slice(7) : null);
+}
+
+const HEX_COLOR = /^#[0-9a-f]{6}$/i;
+const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+function singleGrapheme(s: string): boolean {
+    return s.length <= 16 && [...segmenter.segment(s)].length === 1;
 }
 
 const INVITE_ALPHABET = "23456789abcdefghjkmnpqrstuvwxyz";
@@ -118,6 +143,14 @@ function randomInviteCode(): string {
 const insertJam = db.prepare("INSERT INTO jams (id, name, owner_id, invite_code, created_at) VALUES (?, ?, ?, ?, ?)");
 const getJamById = db.prepare("SELECT id, name, invite_code FROM jams WHERE id = ?");
 const getJamByCode = db.prepare("SELECT id, name, invite_code FROM jams WHERE invite_code = ?");
+const insertMember = db.prepare("INSERT OR IGNORE INTO members (jam_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)");
+const listMyJams = db.prepare(`
+    SELECT j.id, j.name, j.invite_code, m.role, j.created_at,
+        COALESCE((SELECT MAX(ts) FROM edit_log e WHERE e.jam_id = j.id), j.created_at) AS last_active
+    FROM members m JOIN jams j ON j.id = m.jam_id
+    WHERE m.user_id = ?
+    ORDER BY last_active DESC
+`);
 
 const insertLog = db.prepare(
     "INSERT INTO edit_log (jam_id, doc_id, user_id, kind, client_meta, payload, ts) VALUES (?, ?, ?, ?, ?, ?, ?)"
@@ -173,10 +206,12 @@ function removeSnapshot(jamId: string, path: string) {
     deleteEmptyBlob.run(pointer.hash);
 }
 
+type Peer = { send(d: any): void };
+
 interface JamRoom {
     docs: Map<string, Y.Doc>;
     snapshots: Map<string, Buffer>;
-    peers: Set<{ send(d: any): void }>;
+    peers: Set<Peer>;
 }
 
 const rooms = new Map<string, JamRoom>();
@@ -210,6 +245,21 @@ function getDocInRoom(room: JamRoom, path: string): Y.Doc {
     return doc;
 }
 
+const connectionUser = new Map<object, User>();
+
+function onlineUsers(room: JamRoom): User[] {
+    const seen = new Map<string, User>();
+    for (const p of room.peers) {
+        const u = connectionUser.get(p);
+        if (u && !seen.has(u.id)) seen.set(u.id, u);
+    }
+    return [...seen.values()];
+}
+
+function broadcastPresence(room: JamRoom) {
+    const msg = JSON.stringify({ type: "presence", online: onlineUsers(room) });
+}
+
 function dropRoomIfEmpty(jamId: string) {
     const room = rooms.get(jamId);
     if (room && room.peers.size === 0) {
@@ -238,6 +288,62 @@ app.get("/me", (c) => {
     return c.json(user);
 });
 
+app.patch("/me", async (c) => {
+    const user = userFromRequest(c);
+    if (!user) return c.json({ error: "invalid token" }, 401);
+
+    const body = await c.req.json().catch(() => ({}));
+    let { name, color, avatar } = user;
+
+    if (body.name !== undefined) {
+        if (typeof body.name !== "string" || !body.name.trim() || body.name.trim().length > 32) {
+            return c.json({ error: "name must be 1-32 characters" }, 400);
+        }
+        name = body.name.trim();
+    }
+    if (body.color !== undefined) {
+        if (typeof body.color !== "string" || !HEX_COLOR.test(body.color)) {
+            return c.json({ error: "color must look like #61afef" }, 400);
+        }
+        color = body.color.toLowerCase();
+    }
+    if (body.avatar !== undefined) {
+        if (body.avatar === null || body.avatar === "") avatar = null;
+        else if (typeof body.avatar !== "string" || !singleGrapheme(body.avatar.trim())) {
+            return c.json({ error: "avatar must be a single emoji" }, 400);
+        } else avatar = body.avatar.trim();
+    }
+
+    updateUser.run(name, color, avatar, user.id);
+    const updated: User = { id: user.id, name, color, avatar };
+
+    let touched = false;
+    for (const [conn, u] of connectionUser) {
+        if (u.id === user.id) { connectionUser.set(conn, updated); touched = true; }
+    }
+    if (touched) for (const room of rooms.values()) broadcastPresence(room);
+
+    return c.json(updated);
+});
+
+app.get("/jams", async (c) => {
+    const user = userFromRequest(c);
+    if (!user) return c.json({ error: "invalid token" }, 401);
+
+    const rows = listMyJams.all(user.id) as { id: string; name: string; invite_code: string; role: string; created_at: number; last_active: number }[];
+    return c.json(rows.map((r) => {
+        const room = rooms.get(r.id);
+        return {
+            jamId: r.id,
+            name: r.name,
+            inviteCode: r.invite_code,
+            role: r.role,
+            lastActive: r.last_active,
+            online: room ? onlineUsers(room).map((u) => u.name) : [],
+        };
+    }));
+});
+
 app.post("/jams", async (c) => {
     const user = userFromRequest(c);
     if (!user) return c.json({ error: "invalid token" }, 401);
@@ -249,7 +355,9 @@ app.post("/jams", async (c) => {
     let inviteCode = randomInviteCode();
     while (getJamByCode.get(inviteCode)) inviteCode = randomInviteCode();
 
-    insertJam.run(id, name, user.id, inviteCode, Date.now());
+    const now = Date.now();
+    insertJam.run(id, name, user.id, inviteCode, now);
+    insertMember.run(id, user.id, "owner", now);
     return c.json({ jamId: id, name, inviteCode });
 });
 
@@ -262,7 +370,8 @@ app.post("/jams/join", async (c) => {
     const jam = getJamByCode.get(code) as { id: string; name: string; invite_code: string } | undefined;
     if (!jam) return c.json({ error: "invalid invite code" }, 404);
 
-    return c.json({ jamId: jam.id, name: jam.name });
+    insertMember.run(jam.id, user.id, "editor", Date.now());
+    return c.json({ jamId: jam.id, name: jam.name, inviteCode: jam.invite_code });
 });
 
 app.get("/jams/:id/stats", (c) => {

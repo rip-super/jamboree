@@ -558,15 +558,22 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     });
 
     ws.addEventListener("close", () => {
+        shutdown();
         if (!stopped) vscode.window.showWarningMessage("jamboree: lost connection to the server. Reload the window to reconnect.");
     });
 
+    function shutdown() {
+        if (stopped) return;
+        stopped = true;
+        for (const timer of saveTimers.values()) clearTimeout(timer);
+        for (const d of disposables) d.dispose();
+        disposables.length = 0;
+        flushBaselineNow();
+    }
+
     return {
         dispose() {
-            stopped = true;
-            for (const timer of saveTimers.values()) clearTimeout(timer);
-            for (const d of disposables) d.dispose();
-            flushBaselineNow();
+            shutdown();
             ws.close();
         },
     };

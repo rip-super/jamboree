@@ -106,7 +106,7 @@ function hashToken(token: string): string {
 
 const insertUser = db.prepare("INSERT INTO users (id, name, color, created_at) VALUES (?, ?, ?, ?)");
 const insertSession = db.prepare("INSERT INTO sessions (token_hash, user_id, created_at, last_seen) VALUES (?, ?, ?, ?)");
-const getUserById = db.prepare("SELECT id, name, color FROM users WHERE id = ?");
+const getUserById = db.prepare("SELECT id, name, color, avatar FROM users WHERE id = ?");
 const updateUser = db.prepare("UPDATE users SET name = ?, color = ?, avatar = ? WHERE id = ?");
 
 interface User { id: string; name: string; color: string; avatar: string | null };
@@ -258,6 +258,7 @@ function onlineUsers(room: JamRoom): User[] {
 
 function broadcastPresence(room: JamRoom) {
     const msg = JSON.stringify({ type: "presence", online: onlineUsers(room) });
+    for (const p of room.peers) p.send(msg);
 }
 
 function dropRoomIfEmpty(jamId: string) {
@@ -407,12 +408,16 @@ app.get("/ws", upgradeWebSocket(() => ({
         const me = connectionUser.get(ws);
 
         if (msg.type === "join_jam") {
+            if (!me) {
+                ws.send(JSON.stringify({ type: "error", code: "unauthorized", message: "send auth before join_jam" }));
+                return;
+            }
             const jam = getJamById.get(msg.jamId) as { id: string; name: string } | undefined;
             if (!jam) {
                 ws.send(JSON.stringify({ type: "error", code: "no_such_jam", message: "that jam doesn't exist" }));
                 return;
             }
-            insertMember.run(jam.id, me?.id, "editor", Date.now());
+            insertMember.run(jam.id, me.id, "editor", Date.now());
             const room = loadRoom(msg.jamId);
             room.peers.add(ws);
             connectionJam.set(ws, msg.jamId);

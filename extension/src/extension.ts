@@ -561,8 +561,9 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     });
 
     ws.addEventListener("close", () => {
+        if (stopped) return;
         shutdown();
-        if (!stopped) vscode.window.showWarningMessage("jamboree: lost connection to the server. Reload the window to reconnect.");
+        vscode.window.showWarningMessage("jamboree: lost connection to the server. Reload the window to reconnect.");
     });
 
     function shutdown() {

@@ -327,6 +327,17 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             }
             liveBaseline[path] = hashBytes(remote.bytes);
         }
+        function adoptRemote(path: string, remote: { kind: "live" | "snapshot"; bytes: Uint8Array; rawUpdate?: Uint8Array }) {
+            classification.set(path, remote.kind);
+            if (remote.kind === "snapshot") {
+                lastSnapshotHash.set(path, hashBytes(remote.bytes));
+            } else {
+                suppressDiskWrite.add(path);
+                applyKnownUpdate(path, remote.rawUpdate!);
+                suppressDiskWrite.delete(path);
+            }
+            liveBaseline[path] = hashBytes(remote.bytes);
+        }
         function keepLocalAndUpload(path: string, bytes: Uint8Array, remote?: { rawUpdate?: Uint8Array }) {
             const cls = classify(path, bytes);
             classification.set(path, cls);
@@ -369,7 +380,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             if (!hasBaseline && !local && remote) { acceptRemote(path, remote); continue; }
             if (!hasBaseline && local && !remote) { keepLocalAndUpload(path, local); continue; }
             if (!hasBaseline && local && remote) {
-                if (localHash === remoteHash) { liveBaseline[path] = remoteHash; continue; }
+                if (localHash === remoteHash) { adoptRemote(path, remote); continue; }
                 await saveConflictCopy(path, local);
                 acceptRemote(path, remote);
                 continue;
@@ -388,10 +399,10 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 await vscode.workspace.fs.delete(vscode.Uri.joinPath(folder.uri, path));
                 continue;
             }
-            if (localHash === baselineHash && remoteHash === baselineHash) continue;
+            if (localHash === baselineHash && remoteHash === baselineHash) { adoptRemote(path, remote!); continue; }
             if (localHash === baselineHash) { acceptRemote(path, remote!); continue; }
             if (remoteHash === baselineHash) { keepLocalAndUpload(path, local!, remote); continue; }
-            if (localHash === remoteHash) { liveBaseline[path] = remoteHash; continue; }
+            if (localHash === remoteHash) { adoptRemote(path, remote!); continue; }
             await saveConflictCopy(path, local!);
             acceptRemote(path, remote!);
         }

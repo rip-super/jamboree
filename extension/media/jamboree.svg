@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="17.5 15.5 93 93" fill="none" stroke="currentColor" stroke-linejoin="round">
+  <defs><path id="p" d="M0 0L0 18L4.5 14L7.5 20.5L10.5 19.2L7.6 13L13 13Z"/></defs>
+  <use href="#p" transform="translate(58 18) scale(-2.6 2.6)" stroke-width="2.3"/>
+  <use href="#p" transform="translate(70 18) scale(2.6)" stroke-width="2.3"/>
+  <use href="#p" transform="translate(91 108) matrix(0 -2.5 -2.5 0 0 0)" stroke-width="2.4"/>
+</svg>

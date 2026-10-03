@@ -2,9 +2,10 @@
     "name": "jamboree",
     "displayName": "jamboree",
     "description": "code with chaos and friends!",
+    "icon": "media/icon.png",
     "version": "0.0.1",
     "engines": {
-        "vscode": "^1.136.0"
+        "vscode": "^1.138.0"
     },
     "categories": [
         "Other"
@@ -34,8 +35,91 @@
                 "command": "jamboree.copyInviteCode",
                 "title": "Copy Invite Code",
                 "category": "Jamboree"
+            },
+            {
+                "command": "jamboree.openJam",
+                "title": "Open Jam",
+                "category": "Jamboree"
+            },
+            {
+                "command": "jamboree.editProfile",
+                "title": "Edit Profile",
+                "category": "Jamboree"
+            },
+            {
+                "command": "jamboree.reconnect",
+                "title": "Reconnect",
+                "category": "Jamboree"
+            },
+            {
+                "command": "jamboree.showMenu",
+                "title": "Show Menu",
+                "category": "Jamboree"
             }
-        ]
+        ],
+        "viewsContainers": {
+            "activitybar": [
+                {
+                    "id": "jamboree",
+                    "title": "Jamboree",
+                    "icon": "media/jamboree.svg"
+                }
+            ]
+        },
+        "views": {
+            "jamboree": [
+                {
+                    "type": "webview",
+                    "id": "jamboree.sidebar",
+                    "name": "Jamboree",
+                    "icon": "media/jamboree.svg"
+                }
+            ]
+        },
+        "menus": {
+            "commandPalette": [
+                {
+                    "command": "jamboree.showMenu",
+                    "when": "false"
+                },
+                {
+                    "command": "jamboree.leaveJam",
+                    "when": "jamboree.inJam"
+                },
+                {
+                    "command": "jamboree.copyInviteCode",
+                    "when": "jamboree.inJam"
+                }
+            ]
+        },
+        "configuration": {
+            "title": "Jamboree",
+            "properties": {
+                "jamboree.serverUrl": {
+                    "type": "string",
+                    "default": "http://localhost:6006",
+                    "markdownDescription": "Address of the Jamboree server, ex: `https://jam.example.com`. Reload the window after changing it."
+                },
+                "jamboree.statusBar.alignment": {
+                    "type": "string",
+                    "enum": [
+                        "left",
+                        "right"
+                    ],
+                    "default": "left",
+                    "enumDescriptions": [
+                        "Left side of the status bar",
+                        "Right side of the status bar"
+                    ],
+                    "markdownDescription": "Which side of the status bar the Jamboree item sits on."
+                },
+                "jamboree.statusBar.priority": {
+                    "type": "number",
+                    "default": -100,
+                    "markdownDescription": "Position within that side. Higher numbers sit further left. The default, `-100`, puts it after VS Code's own items on the left side."
+                }
+            }
+        }
     },
     "scripts": {
         "vscode:prepublish": "npm run package",

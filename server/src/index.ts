@@ -96,7 +96,15 @@ db.exec(`
 `);
 
 const COLORS = ["#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#d19a66"];
+const EMOJIS = [
+    "🦊", "🐸", "🐙", "🦉", "🐢", "🐝", "🦄", "🐧", "🐳", "🦖", "🐼", "🦁", "🐱", "🐶", "🐨", "🦋",
+    "🐞", "🌵", "🍄", "🌻", "🍀", "🍉", "🍩", "🌮", "🍕", "🚀", "🛸", "🪐", "🌙", "⭐", "⚡", "🔥",
+    "🌈", "❄️", "🎸", "🎧", "🎲", "🧩", "🔮", "🎨",
+];
 
+function randomFrom<T>(list: T[]): T {
+    return list[Math.floor(Math.random() * list.length)];
+}
 function randomToken(): string {
     return randomBytes(32).toString("hex");
 }
@@ -104,9 +112,14 @@ function hashToken(token: string): string {
     return createHash("sha256").update(token).digest("hex");
 }
 
-const insertUser = db.prepare("INSERT INTO users (id, name, color, created_at) VALUES (?, ?, ?, ?)");
-const insertSession = db.prepare("INSERT INTO sessions (token_hash, user_id, created_at, last_seen) VALUES (?, ?, ?, ?)");
-const getUserById = db.prepare("SELECT id, name, color, avatar FROM users WHERE id = ?");
+const insertUser = db.prepare("INSERT INTO users (id, name, color, avatar, created_at) VALUES (?, ?, ?, ?, ?)");
+{
+    const setAvatar = db.prepare("UPDATE users SET avatar = ? WHERE id = ?");
+    for (const { id } of db.prepare("SELECT id FROM users WHERE avatar IS NULL").all() as { id: string }[]) {
+        setAvatar.run(randomFrom(EMOJIS), id);
+    }
+}
+const insertSession = db.prepare("INSERT INTO sessions (token_hash, user_id, created_at, last_seen) VALUES (?, ?, ?, ?)"); const getUserById = db.prepare("SELECT id, name, color, avatar FROM users WHERE id = ?");
 const updateUser = db.prepare("UPDATE users SET name = ?, color = ?, avatar = ? WHERE id = ?");
 
 interface User { id: string; name: string; color: string; avatar: string | null };
@@ -129,8 +142,10 @@ function userFromRequest(c: { req: { header(name: string): string | undefined } 
 const HEX_COLOR = /^#[0-9a-f]{6}$/i;
 const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
-function singleGrapheme(s: string): boolean {
-    return s.length <= 16 && [...segmenter.segment(s)].length === 1;
+const PICTOGRAPHIC = /\p{Extended_Pictographic}|\p{Regional_Indicator}/u;
+
+function isSingleEmoji(s: string): boolean {
+    return s.length <= 16 && [...segmenter.segment(s)].length === 1 && PICTOGRAPHIC.test(s);
 }
 
 const INVITE_ALPHABET = "23456789abcdefghjkmnpqrstuvwxyz";
@@ -273,14 +288,15 @@ app.post("/auth/guest", async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : "Guest";
     const id = randomBytes(8).toString("hex");
-    const color = COLORS[Math.floor(Math.random() * COLORS.length)];
+    const color = randomFrom(COLORS);
+    const avatar = randomFrom(EMOJIS);
     const now = Date.now();
-    insertUser.run(id, name, color, now);
+    insertUser.run(id, name, color, avatar, now);
 
     const token = randomToken();
     insertSession.run(hashToken(token), id, now, now);
 
-    return c.json({ userId: id, token, name, color });
+    return c.json({ userId: id, token, name, color, avatar });
 });
 
 app.get("/me", (c) => {
@@ -309,10 +325,10 @@ app.patch("/me", async (c) => {
         color = body.color.toLowerCase();
     }
     if (body.avatar !== undefined) {
-        if (body.avatar === null || body.avatar === "") avatar = null;
-        else if (typeof body.avatar !== "string" || !singleGrapheme(body.avatar.trim())) {
+        if (typeof body.avatar !== "string" || !isSingleEmoji(body.avatar.trim())) {
             return c.json({ error: "avatar must be a single emoji" }, 400);
-        } else avatar = body.avatar.trim();
+        }
+        avatar = body.avatar.trim();
     }
 
     updateUser.run(name, color, avatar, user.id);

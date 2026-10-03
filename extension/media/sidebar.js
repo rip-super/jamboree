@@ -65,7 +65,9 @@
                 ${avatar(me, "lg")}
                 <div class="profile-text">
                     <div class="profile-name">${esc(me.name)}</div>
-                    <div class="muted small">Guest profile</div>
+                    <div class="muted small">${me.github
+                ? `GitHub · @${esc(me.github)}`
+                : `Guest profile · <button class="btn-link" data-action="signInWithGitHub">Sign in with GitHub</button>`}</div>
                 </div>
                 <button class="btn-link" data-action="editProfile">Edit</button>
             </div>
@@ -113,7 +115,9 @@
                     <button class="btn" type="submit" ${profileSaving ? "disabled" : ""}>${profileSaving ? "Saving…" : "Save profile"}</button>
                     <button class="btn btn-secondary" type="button" data-action="cancelProfile">Cancel</button>
                 </div>
-                <p class="muted small">Guest profiles live in this VS Code install. Reinstall or wipe it and this profile is gone.</p>
+                <p class="muted small">${me.github
+                ? `Signed in with GitHub as @${esc(me.github)}. <button class="btn-link" data-action="signOut">Sign out</button>`
+                : `Guest profiles live in this VS Code install. Reinstall or wipe it and this profile is gone. <button class="btn-link" data-action="signInWithGitHub">Sign in with GitHub</button> to keep it.`}</p>
             </form>
         </section>`;
     }

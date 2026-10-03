@@ -65,6 +65,7 @@ interface Identity {
     name: string;
     color: string;
     avatar: string | null,
+    github: string | null;
 }
 
 interface JamBinding {
@@ -100,8 +101,8 @@ async function ensureIdentity(context: vscode.ExtensionContext): Promise<Identit
     if (existingToken) {
         const res = await fetch(`${serverUrl()}/me`, { headers: { authorization: `Bearer ${existingToken}` } });
         if (res.ok) {
-            const user = await res.json() as { id: string; name: string; color: string; avatar: string | null };
-            return { userId: user.id, token: existingToken, name: user.name, color: user.color, avatar: user.avatar ?? null };
+            const user = await res.json() as { id: string; name: string; color: string; avatar: string | null; github: string | null };
+            return { userId: user.id, token: existingToken, name: user.name, color: user.color, avatar: user.avatar ?? null, github: user.github ?? null };
         }
     }
 
@@ -112,7 +113,7 @@ async function ensureIdentity(context: vscode.ExtensionContext): Promise<Identit
     });
     if (!res.ok) throw new Error(`server said ${res.status}`);
     const created = await res.json() as Identity;
-    const identity = { ...created, avatar: created.avatar ?? null };
+    const identity = { ...created, avatar: created.avatar ?? null, github: null };
     await context.secrets.store(tokenKey(), identity.token);
     return identity;
 }
@@ -770,7 +771,7 @@ class JamStatusBar implements vscode.Disposable {
 }
 
 interface SidebarState {
-    me: { id: string; name: string; color: string; avatar: string | null } | null;
+    me: { id: string; name: string; color: string; avatar: string | null; github: string | null } | null;
     serverReachable: boolean;
     serverUrl: string;
     folderName: string | null;
@@ -794,6 +795,8 @@ interface SidebarActions {
     refreshJams(): Promise<void>;
     openFolder(): Promise<void>;
     openSettings(): Promise<void>;
+    signInWithGitHub(): Promise<void>;
+    signOut(): Promise<void>;
 }
 
 type Incoming =
@@ -807,7 +810,9 @@ type Incoming =
     | { type: "reconnect" }
     | { type: "refreshJams" }
     | { type: "openFolder" }
-    | { type: "openSettings" };
+    | { type: "openSettings" }
+    | { type: "signInWithGitHub" }
+    | { type: "signOut" };
 
 class SidebarProvider implements vscode.WebviewViewProvider {
     static readonly viewId = "jamboree.sidebar";
@@ -878,6 +883,8 @@ class SidebarProvider implements vscode.WebviewViewProvider {
             case "refreshJams": return this.actions.refreshJams();
             case "openFolder": return this.actions.openFolder();
             case "openSettings": return this.actions.openSettings();
+            case "signInWithGitHub": return this.actions.signInWithGitHub();
+            case "signOut": return this.actions.signOut();
         }
     }
 
@@ -923,7 +930,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     function sidebarState(): SidebarState {
         return {
-            me: identity ? { id: identity.userId, name: identity.name, color: identity.color, avatar: identity.avatar } : null,
+            me: identity ? { id: identity.userId, name: identity.name, color: identity.color, avatar: identity.avatar, github: identity.github } : null,
             serverReachable,
             serverUrl: serverUrl(),
             folderName: folder?.name ?? null,
@@ -948,6 +955,8 @@ export function activate(context: vscode.ExtensionContext) {
         refreshJams: () => refreshJams(),
         openFolder: async () => { await vscode.commands.executeCommand("vscode.openFolder"); },
         openSettings: async () => { await vscode.commands.executeCommand("workbench.action.openSettings", "jamboree"); },
+        signInWithGitHub: () => signInWithGitHub(),
+        signOut: () => signOut(),
     });
 
     const statusBar = new JamStatusBar(() => ({
@@ -963,6 +972,7 @@ export function activate(context: vscode.ExtensionContext) {
         sidebar.update();
         statusBar.refresh();
         void vscode.commands.executeCommand("setContext", "jamboree.inJam", current !== null);
+        void vscode.commands.executeCommand("setContext", "jamboree.githubLinked", !!identity?.github);
     }
 
     let identityPromise: Promise<Identity> | null = null;
@@ -1270,6 +1280,79 @@ export function activate(context: vscode.ExtensionContext) {
         return null;
     }
 
+    let signingIn = false;
+    async function signInWithGitHub() {
+        if (signingIn) return;
+        if (identity?.github) {
+            vscode.window.showInformationMessage(`jamboree: you're already signed in as @${identity.github}`);
+            return;
+        }
+
+        let github: vscode.AuthenticationSession;
+        try {
+            github = await vscode.authentication.getSession("github", ["read:user"], { createIfNone: true });
+        } catch {
+            return;
+        }
+
+        signingIn = true;
+        try {
+            const res = await api("POST", "/auth/github", { accessToken: github.accessToken });
+            const body = await res.json().catch(() => ({})) as {
+                user?: { id: string; name: string; color: string; avatar: string | null; github: string | null };
+                merged?: boolean;
+                error?: string;
+            };
+            if (!res.ok || !body.user) {
+                vscode.window.showErrorMessage(`jamboree: couldn't sign in with GitHub (${body.error ?? `server said ${res.status}`})`);
+                return;
+            }
+            const me = await getIdentity();
+            identity = { ...me, userId: body.user.id, name: body.user.name, color: body.user.color, avatar: body.user.avatar, github: body.user.github };
+            changed();
+            void refreshJams();
+            vscode.window.showInformationMessage(body.merged
+                ? `jamboree: signed in as @${body.user.github}. Your jams from your other computer are here now.`
+                : `jamboree: signed in as @${body.user.github}. Your profile and jams now follow you to any computer.`);
+        } catch {
+            vscode.window.showErrorMessage(`jamboree: couldn't reach the server at ${serverUrl()}`);
+        } finally {
+            signingIn = false;
+        }
+    }
+
+    async function signOut() {
+        if (!identity?.github) return;
+        const ok = await vscode.window.showWarningMessage(
+            `Sign out of @${identity.github}?`,
+            { modal: true, detail: "This computer becomes a new guest and leaves the current jam. Your jams stay on your GitHub account; sign in again to get them back." },
+            "Sign Out",
+        );
+        if (ok !== "Sign Out") return;
+
+        if (current && folder) {
+            session?.dispose();
+            session = null;
+            current = null;
+            online = [];
+            connectedAt = null;
+            await setBinding(folder.uri.fsPath, null);
+        }
+        try { await api("POST", "/auth/logout"); } catch { }
+        await context.secrets.delete(tokenKey());
+        identity = null;
+        identityPromise = null;
+        myJams = null;
+        changed();
+
+        try {
+            await getIdentity();
+            vscode.window.showInformationMessage("jamboree: signed out. You're a new guest on this computer.");
+        } catch {
+            vscode.window.showErrorMessage(`jamboree: signed out, but couldn't reach the server at ${serverUrl()} to make a new guest`);
+        }
+    }
+
     async function showMenu() {
         type Item = vscode.QuickPickItem & { run: () => unknown };
         const items: Item[] = [];
@@ -1286,6 +1369,9 @@ export function activate(context: vscode.ExtensionContext) {
             );
         }
         items.push({ label: "$(account) Edit profile", run: () => sidebar.revealProfileEditor() });
+        items.push(identity?.github
+            ? { label: "$(sign-out) Sign out", description: `@${identity.github}`, run: signOut }
+            : { label: "$(github) Sign in with GitHub", description: "keep your profile and jams on every computer", run: signInWithGitHub });
         const pick = await vscode.window.showQuickPick(items, { title: "Jamboree" });
         await pick?.run();
     }
@@ -1339,6 +1425,8 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.commands.registerCommand("jamboree.editProfile", () => sidebar.revealProfileEditor()),
         vscode.commands.registerCommand("jamboree.showMenu", showMenu),
         vscode.commands.registerCommand("jamboree.reconnect", reconnect),
+        vscode.commands.registerCommand("jamboree.signInWithGitHub", signInWithGitHub),
+        vscode.commands.registerCommand("jamboree.signOut", signOut),
 
         vscode.workspace.onDidChangeConfiguration((e) => {
             if (!e.affectsConfiguration("jamboree.serverUrl")) return;

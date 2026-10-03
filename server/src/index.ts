@@ -119,10 +119,11 @@ const insertUser = db.prepare("INSERT INTO users (id, name, color, avatar, creat
         setAvatar.run(randomFrom(EMOJIS), id);
     }
 }
-const insertSession = db.prepare("INSERT INTO sessions (token_hash, user_id, created_at, last_seen) VALUES (?, ?, ?, ?)"); const getUserById = db.prepare("SELECT id, name, color, avatar FROM users WHERE id = ?");
+const insertSession = db.prepare("INSERT INTO sessions (token_hash, user_id, created_at, last_seen) VALUES (?, ?, ?, ?)");
+const getUserById = db.prepare("SELECT id, name, color, avatar, github_login AS github FROM users WHERE id = ?");
 const updateUser = db.prepare("UPDATE users SET name = ?, color = ?, avatar = ? WHERE id = ?");
 
-interface User { id: string; name: string; color: string; avatar: string | null };
+interface User { id: string; name: string; color: string; avatar: string | null; github: string | null };
 const getSessionByHash = db.prepare("SELECT user_id FROM sessions WHERE token_hash = ?");
 const touchSession = db.prepare("UPDATE sessions SET last_seen = ? WHERE token_hash = ?");
 
@@ -147,6 +148,51 @@ const PICTOGRAPHIC = /\p{Extended_Pictographic}|\p{Regional_Indicator}/u;
 function isSingleEmoji(s: string): boolean {
     return s.length <= 16 && [...segmenter.segment(s)].length === 1 && PICTOGRAPHIC.test(s);
 }
+
+const GITUHB_API = "https://api.github.com";
+const getGithubIdOf = db.prepare("SELECT github_id FROM users WHERE id = ?");
+const getUserByGithubId = db.prepare("SELECT id FROM users WHERE github_id = ?");
+const linkGithub = db.prepare("UPDATE users SET github_id = ?, github_login = ?, name = ? WHERE id = ?");
+const setGithubLogin = db.prepare("UPDATE users SET github_login = ? WHERE id = ?");
+const deleteSession = db.prepare("DELETE FROM sessions WHERE token_hash = ?");
+
+type GithubUser = { id: number; login: string; name: string | null };
+
+async function fetchGithubUser(accessToken: string): Promise<GithubUser | "rejected" | "unreachable"> {
+    let res: Response;
+    try {
+        res = await fetch(`${GITUHB_API}/user`, {
+            headers: { authorization: `Bearer ${accessToken}`, accept: "application/vnd.github+json", "user-agent": "jamboree-server" },
+            signal: AbortSignal.timeout(10_000),
+        });
+    } catch {
+        return "unreachable"
+    }
+
+    if (res.status === 401 || res.status === 403) return "rejected";
+    if (!res.ok) return "unreachable";
+    const body = await res.json().catch(() => ({})) as { id?: unknown; login?: unknown; name?: unknown };
+    if (typeof body.id !== "number" || typeof body.login !== "string") return "unreachable";
+    return { id: body.id, login: body.login, name: typeof body.name === "string" && body.name.trim() ? body.name.trim() : null };
+}
+
+const ROLE_RANK: Record<string, number> = { editor: 1, owner: 2 };
+const membershipsOf = db.prepare("SELECT jam_id, role, joined_at FROM members WHERE user_id = ?");
+const membershipOf = db.prepare("SELECT role FROM members WHERE jam_id = ? AND user_id = ?");
+const setRole = db.prepare("UPDATE members SET role = ? WHERE jam_id = ? AND user_id = ?");
+
+const mergeUsers = db.transaction((fromId: string, intoId: string) => {
+    for (const m of membershipsOf.all(fromId) as { jam_id: string; role: string; joined_at: number }[]) {
+        const existing = membershipOf.get(m.jam_id, intoId) as { role: string } | undefined;
+        if (!existing) insertMember.run(m.jam_id, intoId, m.role, m.joined_at);
+        else if ((ROLE_RANK[m.role] ?? 0) > (ROLE_RANK[existing.role] ?? 0)) setRole.run(m.role, m.jam_id, intoId);
+    }
+    db.prepare("DELETE FROM members WHERE user_id = ?").run(fromId);
+    db.prepare("UPDATE jams SET owner_id = ? WHERE owner_id = ?").run(intoId, fromId);
+    db.prepare("UPDATE edit_log SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
+    db.prepare("UPDATE sessions SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
+    db.prepare("DELETE FROM users WHERE id = ?").run(fromId);
+});
 
 const INVITE_ALPHABET = "23456789abcdefghjkmnpqrstuvwxyz";
 
@@ -296,7 +342,57 @@ app.post("/auth/guest", async (c) => {
     const token = randomToken();
     insertSession.run(hashToken(token), id, now, now);
 
-    return c.json({ userId: id, token, name, color, avatar });
+    return c.json({ userId: id, token, name, color, avatar, github: null });
+});
+
+app.post("/auth/github", async (c) => {
+    const user = userFromRequest(c);
+    if (!user) return c.json({ error: "invalid token" }, 401);
+
+    const body = await c.req.json().catch(() => ({}));
+    if (typeof body.accessToken !== "string" || !body.accessToken || body.accessToken.length > 512) {
+        return c.json({ error: "accessToken is required" }, 400);
+    }
+
+    const gh = await fetchGithubUser(body.accessToken);
+    if (gh === "unreachable") return c.json({ error: "couldn't reach GitHub, try again in a bit" }, 502);
+    if (gh === "rejected") return c.json({ error: "GitHub didn't accept that sign-in" }, 401);
+
+    const linkedId = (getGithubIdOf.get(user.id) as { github_id: number | null }).github_id;
+    if (linkedId !== null && linkedId !== gh.id) {
+        return c.json({ error: "this profile is already linked to a different GitHub account" }, 409);
+    }
+
+    let finalId = user.id;
+    let merged = false;
+    if (linkedId === null) {
+        const existing = getUserByGithubId.get(gh.id) as { id: string } | undefined;
+        if (existing) {
+            mergeUsers(user.id, existing.id);
+            finalId = existing.id;
+            merged = true;
+        } else {
+            const name = user.name === "Guest" ? (gh.name ?? gh.login).slice(0, 32) : user.name;
+            linkGithub.run(gh.id, gh.login, name, user.id);
+        }
+    }
+    setGithubLogin.run(gh.login, finalId);
+
+    const updated = getUserById.get(finalId) as User;
+    let touched = false;
+    for (const [conn, u] of connectionUser) {
+        if (u.id === user.id || u.id === finalId) { connectionUser.set(conn, updated); touched = true; }
+    }
+    if (touched) for (const room of rooms.values()) broadcastPresence(room);
+
+    return c.json({ user: updated, merged });
+});
+
+app.post("/auth/logout", (c) => {
+    const auth = c.req.header("authorization");
+    const token = auth?.startsWith("Bearer ") ? auth.slice(7) : null;
+    if (token) deleteSession.run(hashToken(token));
+    return c.json({ ok: true });
 });
 
 app.get("/me", (c) => {
@@ -332,7 +428,7 @@ app.patch("/me", async (c) => {
     }
 
     updateUser.run(name, color, avatar, user.id);
-    const updated: User = { id: user.id, name, color, avatar };
+    const updated: User = { id: user.id, name, color, avatar, github: user.github };
 
     let touched = false;
     for (const [conn, u] of connectionUser) {

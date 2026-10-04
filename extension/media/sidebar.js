@@ -9,10 +9,23 @@
     let editingProfile = false;
     let profileError = "";
     let profileSaving = false;
+    let pictureBusy = false;
     let joinError = "";
     let joining = false;
     /** @type {Record<string, string>} */
     const drafts = {};
+    /** @type {Map<string, number>} */
+    const brokenPictures = new Map();
+
+    const PICTURE_SIZE = 128;
+    const PICTURE_MAX_FILE = 25 * 1024 * 1024;
+    const BROKEN_RETRY_MS = 60000;
+
+    const pictureInput = document.createElement("input");
+    pictureInput.type = "file";
+    pictureInput.accept = "image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif";
+    pictureInput.hidden = true;
+    document.body.appendChild(pictureInput);
 
     const esc = (/** @type {unknown} */ s) =>
         String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] || c);
@@ -34,8 +47,29 @@
         return `${Math.floor(hours / 24)}d ago`;
     }
 
-    function avatar(/** @type {{name:string,color:string,avatar:string|null}} */ u, size = "md") {
+    function pictureUrl(/** @type {string} */ hash) {
+        return state.pictures?.[hash] ?? null;
+    }
+
+    function githubPictureUrl(/** @type {string} */ login) {
+        return `https://github.com/${encodeURIComponent(login)}.png?size=${PICTURE_SIZE}`;
+    }
+
+    function isBroken(/** @type {string} */ src) {
+        const at = brokenPictures.get(src);
+        if (at === undefined) return false;
+        if (Date.now() - at < BROKEN_RETRY_MS) return true;
+        brokenPictures.delete(src);
+        return false;
+    }
+
+    /** @param {{name:string,color:string,avatar:string|null,picture?:string|null,pictureSrc?:string|null}} u */
+    function avatar(u, size = "md") {
         const glyph = u.avatar || (u.name.trim()[0] || "?").toUpperCase();
+        const src = u.pictureSrc !== undefined ? u.pictureSrc : (u.picture ? pictureUrl(u.picture) : null);
+        if (src && !isBroken(src)) {
+            return `<span class="avatar avatar-${size} avatar-picture" data-person="${esc(u.color)}" data-fallback="${esc(glyph)}"${u.avatar ? "" : ` data-letter="1"`} aria-hidden="true"><img src="${esc(src)}" alt="" draggable="false"></span>`;
+        }
         return `<span class="avatar avatar-${size}${u.avatar ? "" : " avatar-letter"}" data-person="${esc(u.color)}" aria-hidden="true">${esc(glyph)}</span>`;
     }
 
@@ -75,16 +109,66 @@
         </section>`;
     }
 
+    function avatarMode(/** @type {any} */ me) {
+        return drafts["profile-mode"] ?? (me.picture ? "picture" : "emoji");
+    }
+
+    function draftPictureSrc(/** @type {any} */ me) {
+        const draft = drafts["profile-picture"];
+        if (draft === "github") return me.github ? githubPictureUrl(me.github) : null;
+        if (draft) return draft;
+        return me.picture ? pictureUrl(me.picture) : null;
+    }
+
+    function clearProfileDrafts() {
+        for (const key of ["profile-name", "profile-emoji", "profile-color", "profile-mode", "profile-picture"]) delete drafts[key];
+    }
+
+    function renderPictureWell(/** @type {any} */ me, /** @type {any} */ preview, /** @type {string|null} */ src) {
+        const draft = drafts["profile-picture"];
+        let hint;
+        if (pictureBusy) hint = "Shrinking your image…";
+        else if (draft === "github") hint = "Your GitHub picture. Save to show it to everyone.";
+        else if (draft) hint = "Cropped to a square. Save to show it to everyone.";
+        else if (src) hint = "This is your current picture.";
+        else if (me.picture) hint = "Loading your current picture…";
+        else hint = "Any image works. It's cropped to a square and shrunk.";
+
+        const shown = src && !isBroken(src)
+            ? avatar({ ...preview, pictureSrc: src }, "xl")
+            : `<span class="avatar avatar-xl avatar-empty" aria-hidden="true"></span>`;
+
+        return `
+                    <div class="picture-well">
+                        ${shown}
+                        <div class="picture-actions">
+                            <button type="button" id="profile-upload" class="btn btn-secondary" data-action="choosePicture" ${pictureBusy ? "disabled" : ""}>${src ? "Choose another image…" : "Choose image…"}</button>
+                            ${me.github && draft !== "github"
+                ? `<button type="button" id="profile-github-picture" class="btn-link small" data-action="useGithubPicture">Use my GitHub picture</button>`
+                : ""}
+                            <p class="muted small">${esc(hint)}</p>
+                        </div>
+                    </div>`;
+    }
+
     function renderProfileEditor(/** @type {any} */ me) {
         const name = drafts["profile-name"] ?? (me.name === "Guest" ? "" : me.name);
         const emoji = drafts["profile-emoji"] ?? (me.avatar || state.emojis[0]);
         const color = drafts["profile-color"] ?? me.color;
-        const preview = { name: name.trim() || "Guest", avatar: emoji, color };
+        const mode = avatarMode(me);
+        const src = draftPictureSrc(me);
+        const preview = { name: name.trim() || "Guest", avatar: emoji, color, pictureSrc: mode === "picture" ? src : null };
         const swatches = state.colors.map((/** @type {string} */ c, /** @type {number} */ i) => `
             <label class="swatch" data-person="${esc(c)}" title="${esc(c)}">
                 <input type="radio" id="profile-color-${i}" name="profile-color" value="${esc(c)}" ${c.toLowerCase() === color.toLowerCase() ? "checked" : ""} aria-label="Color ${i + 1}">
                 <span></span>
             </label>`).join("");
+        const segment = (/** @type {string} */ value, /** @type {string} */ label) => `
+                        <button type="button" id="profile-mode-${value}" class="segment${mode === value ? " is-selected" : ""}" role="radio" aria-checked="${mode === value}" data-action="avatarMode" data-mode="${value}">${label}</button>`;
+        const emojiGrid = `
+                    <div class="emojis" role="radiogroup" aria-label="Emoji">${state.emojis.map((/** @type {string} */ e, /** @type {number} */ i) => `
+                        <button type="button" id="profile-emoji-${i}" class="emoji${e === emoji ? " is-selected" : ""}" role="radio" aria-checked="${e === emoji}" data-action="pickEmoji" data-emoji="${esc(e)}" title="${esc(e)}">${esc(e)}</button>`).join("")}
+                    </div>`;
 
         return `
         <section class="section profile">
@@ -101,10 +185,10 @@
                     <input id="profile-name" class="input" type="text" maxlength="32" value="${esc(name)}" placeholder="Guest" autocomplete="off">
                 </label>
                 <fieldset class="field">
-                    <legend class="label">Emoji</legend>
-                    <div class="emojis" role="radiogroup" aria-label="Emoji">${state.emojis.map((/** @type {string} */ e, /** @type {number} */ i) => `
-                        <button type="button" id="profile-emoji-${i}" class="emoji${e === emoji ? " is-selected" : ""}" role="radio" aria-checked="${e === emoji}" data-action="pickEmoji" data-emoji="${esc(e)}" title="${esc(e)}">${esc(e)}</button>`).join("")}
+                    <legend class="label">Avatar</legend>
+                    <div class="segmented" role="radiogroup" aria-label="Avatar type">${segment("emoji", "Emoji")}${segment("picture", "Picture")}
                     </div>
+                    ${mode === "picture" ? renderPictureWell(me, preview, src) : emojiGrid}
                 </fieldset>
                 <fieldset class="field">
                     <legend class="label">Color</legend>
@@ -112,7 +196,7 @@
                 </fieldset>
                 ${profileError ? `<p class="error" role="alert">${esc(profileError)}</p>` : ""}
                 <div class="row">
-                    <button class="btn" type="submit" ${profileSaving ? "disabled" : ""}>${profileSaving ? "Saving…" : "Save profile"}</button>
+                    <button class="btn" type="submit" ${profileSaving || pictureBusy ? "disabled" : ""}>${profileSaving ? "Saving…" : "Save profile"}</button>
                     <button class="btn btn-secondary" type="button" data-action="cancelProfile">Cancel</button>
                 </div>
                 <p class="muted small">${me.github
@@ -257,6 +341,59 @@
         }
     }
 
+    /** @param {File} file */
+    async function shrinkPicture(file) {
+        if (file.size > PICTURE_MAX_FILE) throw new Error("That image is over 25 MB. Try a smaller one.");
+        /** @type {ImageBitmap} */
+        let bitmap;
+        try {
+            bitmap = await createImageBitmap(file);
+        } catch {
+            throw new Error("Couldn't read that image. Try a PNG, JPEG, WebP or GIF.");
+        }
+        try {
+            const side = Math.min(bitmap.width, bitmap.height);
+            const out = Math.min(PICTURE_SIZE, side);
+            const canvas = document.createElement("canvas");
+            canvas.width = canvas.height = out;
+            const ctx = canvas.getContext("2d");
+            if (!ctx) throw new Error("Couldn't process that image.");
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = "high";
+            ctx.drawImage(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side, 0, 0, out, out);
+            const webp = canvas.toDataURL("image/webp", 0.85);
+            return webp.startsWith("data:image/webp") ? webp : canvas.toDataURL("image/png");
+        } finally {
+            bitmap.close();
+        }
+    }
+
+    pictureInput.addEventListener("change", async () => {
+        const file = pictureInput.files?.[0];
+        pictureInput.value = "";
+        if (!file || !editingProfile) return;
+        pictureBusy = true; profileError = ""; render();
+        try {
+            drafts["profile-picture"] = await shrinkPicture(file);
+            drafts["profile-mode"] = "picture";
+        } catch (err) {
+            profileError = err instanceof Error ? err.message : String(err);
+        }
+        pictureBusy = false;
+        render();
+    });
+
+    app.addEventListener("error", (e) => {
+        const img = e.target;
+        if (!(img instanceof HTMLImageElement)) return;
+        const holder = /** @type {HTMLElement | null} */ (img.closest(".avatar-picture"));
+        if (!holder) return;
+        brokenPictures.set(img.getAttribute("src") || "", Date.now());
+        holder.classList.remove("avatar-picture");
+        if (holder.dataset.letter) holder.classList.add("avatar-letter");
+        holder.textContent = holder.dataset.fallback || "?";
+    }, true);
+
     function tick() {
         const el = document.getElementById("session-time");
         if (el && state?.connectedAt) el.textContent = formatDuration(Date.now() - state.connectedAt);
@@ -281,7 +418,7 @@
         switch (action) {
             case "editProfile":
                 editingProfile = true; profileError = "";
-                delete drafts["profile-name"]; delete drafts["profile-emoji"]; delete drafts["profile-color"];
+                clearProfileDrafts();
                 render();
                 document.getElementById("profile-name")?.focus();
                 return;
@@ -290,8 +427,23 @@
                 profileError = "";
                 render();
                 return;
+            case "avatarMode":
+                drafts["profile-mode"] = btn.dataset.mode === "picture" ? "picture" : "emoji";
+                profileError = "";
+                render();
+                return;
+            case "choosePicture":
+                pictureInput.click();
+                return;
+            case "useGithubPicture":
+                drafts["profile-picture"] = "github";
+                drafts["profile-mode"] = "picture";
+                profileError = "";
+                render();
+                document.getElementById("profile-upload")?.focus();
+                return;
             case "cancelProfile":
-                editingProfile = false; profileError = ""; render();
+                editingProfile = false; profileError = ""; clearProfileDrafts(); render();
                 return;
             case "openJam":
                 vscode.postMessage({ type: "openJam", jamId: btn.dataset.jam });
@@ -317,12 +469,29 @@
         }
 
         if (form.id === "profile-form") {
+            if (pictureBusy || profileSaving) return;
             const me = state.me;
             const name = (drafts["profile-name"] ?? (me.name === "Guest" ? "" : me.name)).trim() || "Guest";
             const emoji = drafts["profile-emoji"] ?? (me.avatar || state.emojis[0]);
             const color = drafts["profile-color"] ?? me.color;
+
+            /** @type {string | null | undefined} */
+            let picture;
+            if (avatarMode(me) === "emoji") {
+                picture = me.picture ? null : undefined;
+            } else if (drafts["profile-picture"]) {
+                picture = drafts["profile-picture"];
+            } else if (!me.picture) {
+                profileError = "Choose an image first, or switch back to Emoji.";
+                render();
+                return;
+            }
+
             profileSaving = true; profileError = ""; render();
-            vscode.postMessage({ type: "saveProfile", name, color, avatar: emoji });
+            /** @type {Record<string, unknown>} */
+            const msg = { type: "saveProfile", name, color, avatar: emoji };
+            if (picture !== undefined) msg.picture = picture;
+            vscode.postMessage(msg);
         }
     });
 
@@ -332,12 +501,13 @@
             state = msg.state;
             render();
         } else if (msg.type === "editProfile") {
+            if (!editingProfile) clearProfileDrafts();
             editingProfile = true; render();
             document.getElementById("profile-name")?.focus();
         } else if (msg.type === "profileResult") {
             profileSaving = false;
             if (msg.error) profileError = msg.error;
-            else { editingProfile = false; delete drafts["profile-name"]; delete drafts["profile-emoji"]; delete drafts["profile-color"]; }
+            else { editingProfile = false; clearProfileDrafts(); }
             render();
         } else if (msg.type === "joinResult") {
             joining = false;

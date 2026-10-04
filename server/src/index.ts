@@ -21,6 +21,19 @@ db.exec(`
     )
 `);
 
+if (!(db.prepare("PRAGMA table_info(users)").all() as { name: string }[]).some((col) => col.name === "picture")) {
+    db.exec("ALTER TABLE users ADD COLUMN picture TEXT");
+}
+
+db.exec(`
+    CREATE TABLE IF NOT EXISTS pictures (
+        hash TEXT PRIMARY KEY,
+        mime TEXT NOT NULL,
+        data BLOB NOT NULL,
+        created_at INTEGER NOT NULL
+    )    
+`);
+
 db.exec(`
     CREATE TABLE IF NOT EXISTS sessions (
         token_hash TEXT PRIMARY KEY,
@@ -120,10 +133,10 @@ const insertUser = db.prepare("INSERT INTO users (id, name, color, avatar, creat
     }
 }
 const insertSession = db.prepare("INSERT INTO sessions (token_hash, user_id, created_at, last_seen) VALUES (?, ?, ?, ?)");
-const getUserById = db.prepare("SELECT id, name, color, avatar, github_login AS github FROM users WHERE id = ?");
+const getUserById = db.prepare("SELECT id, name, color, avatar, picture, github_login AS github FROM users WHERE id = ?");
 const updateUser = db.prepare("UPDATE users SET name = ?, color = ?, avatar = ? WHERE id = ?");
 
-interface User { id: string; name: string; color: string; avatar: string | null; github: string | null };
+interface User { id: string; name: string; color: string; avatar: string | null; picture: string | null; github: string | null };
 const getSessionByHash = db.prepare("SELECT user_id FROM sessions WHERE token_hash = ?");
 const touchSession = db.prepare("UPDATE sessions SET last_seen = ? WHERE token_hash = ?");
 
@@ -175,6 +188,116 @@ async function fetchGithubUser(accessToken: string): Promise<GithubUser | "rejec
     return { id: body.id, login: body.login, name: typeof body.name === "string" && body.name.trim() ? body.name.trim() : null };
 }
 
+const PICTURE_MAX_BYTES = 256 * 1024;
+const PICTURE_MAX_SIDE = 512;
+const PICTURE_MAX_DATA_URL = Math.ceil(PICTURE_MAX_BYTES / 3) * 4 + 64;
+const PICTURE_DATA_URL = /^data:image\/[a-z0-9.+-]+;base64,([a-z0-9+/]+={0,2})$/i;
+
+type Picture = { data: Buffer; mime: string };
+
+const insertPicture = db.prepare("INSERT OR IGNORE INTO pictures (hash, mime, data, created_at) VALUES (?, ?, ?, ?)");
+const getPictureByHash = db.prepare("SELECT mime, data FROM pictures WHERE hash = ?");
+const getPictureOf = db.prepare("SELECT picture FROM users WHERE id = ?");
+const setPictureOf = db.prepare("UPDATE users SET picture = ? WHERE id = ?");
+const deletePictureIfUnused = db.prepare("DELETE FROM pictures WHERE hash = ? AND NOT EXISTS (SELECT 1 FROM users WHERE picture = ?)");
+
+function getImageType(data: Buffer): string | null {
+    if (data.length >= 8 && data.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
+    if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return "image/jpeg";
+    if (data.length >= 12 && data.toString("latin1", 0, 4) === "RIFF" && data.toString("latin1", 8, 12) === "WEBP") return "image/webp";
+    if (data.length >= 6 && /^GIF8[79]a$/.test(data.toString("latin1", 0, 6))) return "image/gif";
+
+    return null;
+}
+
+function imageSize(data: Buffer, mime: string): { width: number, height: number } | null {
+    try {
+        if (mime === "image/png") {
+            return data.toString("latin1", 12, 16) === "IHDR" ? { width: data.readUInt32BE(16), height: data.readUInt32BE(20) } : null;
+        }
+        if (mime === "image/gif") return { width: data.readUInt16LE(6), height: data.readUInt16LE(8) };
+        if (mime === "image/webp") {
+            const chunk = data.toString("latin1", 12, 16);
+            if (chunk === "VP8 ") return { width: data.readUInt16LE(26) & 0x3fff, height: data.readUInt16LE(28) & 0x3fff };
+            if (chunk === "VP8L") {
+                const bits = data.readUInt32LE(21);
+                return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 };
+            }
+            if (chunk === "VP8X") return { width: data.readUIntLE(24, 3) + 1, height: data.readUIntLE(27, 3) + 1 };
+            return null;
+        }
+        if (mime === "image/jpeg") {
+            let i = 2;
+            while (i + 9 < data.length) {
+                if (data[i] !== 0xff) return null;
+                const marker = data[i + 1];
+                if (marker === 0xff) { i++; continue; }
+                if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) { i += 2; continue; }
+                if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+                    return { width: data.readUInt16BE(i + 7), height: data.readUInt16BE(i + 5) };
+                }
+                i += 2 + data.readUInt16BE(i + 2);
+            }
+        }
+    } catch { }
+
+    return null;
+}
+
+function checkPicture(data: Buffer): Picture | string {
+    if (data.length === 0) return "that picture is empty";
+    if (data.length > PICTURE_MAX_BYTES) return `picture must be under ${PICTURE_MAX_BYTES / 1024} KB`
+    const mime = getImageType(data);
+    if (!mime) return "picture must be a PNG, JPEG, WEBP, or GIF";
+    const size = imageSize(data, mime);
+    if (!size || size.width < 1 || size.height < 1) return "that picture looks broken";
+    if (size.width > PICTURE_MAX_SIDE || size.height > PICTURE_MAX_SIDE) return `picture can be at most ${PICTURE_MAX_SIDE}x${PICTURE_MAX_SIDE} pixels`;
+
+    return { data, mime };
+}
+
+function pictureFromDataUrl(value: unknown): Picture | string {
+    if (typeof value !== "string") return "picture must be an image";
+    if (value.length > PICTURE_MAX_DATA_URL) return `picture must be under ${PICTURE_MAX_BYTES / 1024} KB`;
+    const match = PICTURE_DATA_URL.exec(value);
+    if (!match) return "picture must be an image";
+
+    return checkPicture(Buffer.from(match[1], "base64"));
+}
+
+async function fetchGithubPicture(githubId: number): Promise<Picture | null> {
+    try {
+        const res = await fetch(`https://avatars.githubusercontent.com/u/${githubId}?s=128&v=4`, {
+            headers: { "user-agent": "jamboree-server" },
+            signal: AbortSignal.timeout(10_000),
+        });
+        if (!res.ok || Number(res.headers.get("content-length") ?? 0) > PICTURE_MAX_BYTES) return null;
+        const picture = checkPicture(Buffer.from(await res.arrayBuffer()));
+        return typeof picture === "string" ? null : picture;
+    } catch {
+        return null;
+    }
+}
+
+function pictureOf(userId: string): string | null {
+    return (getPictureOf.get(userId) as { picture: string | null } | undefined)?.picture ?? null;
+}
+
+function dropPictureIfUnused(hash: string | null) {
+    if (hash) deletePictureIfUnused.run(hash, hash);
+}
+
+const setUserPicture = db.transaction((userId: string, picture: Picture | null) => {
+    const old = pictureOf(userId);
+    let hash: string | null = null;
+    if (picture) {
+        hash = hashOf(picture.data);
+        insertPicture.run(hash, picture.mime, picture.data, Date.now());
+    }
+    setPictureOf.run(hash, userId);
+    if (old !== hash) dropPictureIfUnused(old);
+});
+
 const ROLE_RANK: Record<string, number> = { editor: 1, owner: 2 };
 const membershipsOf = db.prepare("SELECT jam_id, role, joined_at FROM members WHERE user_id = ?");
 const membershipOf = db.prepare("SELECT role FROM members WHERE jam_id = ? AND user_id = ?");
@@ -190,7 +313,9 @@ const mergeUsers = db.transaction((fromId: string, intoId: string) => {
     db.prepare("UPDATE jams SET owner_id = ? WHERE owner_id = ?").run(intoId, fromId);
     db.prepare("UPDATE edit_log SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
     db.prepare("UPDATE sessions SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
+    const fromPicture = pictureOf(fromId);
     db.prepare("DELETE FROM users WHERE id = ?").run(fromId);
+    dropPictureIfUnused(fromPicture);
 });
 
 const INVITE_ALPHABET = "23456789abcdefghjkmnpqrstuvwxyz";
@@ -341,7 +466,7 @@ app.post("/auth/guest", async (c) => {
     const token = randomToken();
     insertSession.run(hashToken(token), id, now, now);
 
-    return c.json({ userId: id, token, name, color, avatar, github: null });
+    return c.json({ userId: id, token, name, color, avatar, picture: null, github: null });
 });
 
 app.post("/auth/github", async (c) => {
@@ -365,6 +490,7 @@ app.post("/auth/github", async (c) => {
     let finalId = user.id;
     let merged = false;
     if (linkedId === null) {
+        const githubPicture = getUserByGithubId.get(gh.id) ? null : await fetchGithubPicture(gh.id);
         const existing = getUserByGithubId.get(gh.id) as { id: string } | undefined;
         if (existing) {
             mergeUsers(user.id, existing.id);
@@ -373,6 +499,7 @@ app.post("/auth/github", async (c) => {
         } else {
             const name = user.name === "Guest" ? (gh.name ?? gh.login).slice(0, 32) : user.name;
             linkGithub.run(gh.id, gh.login, name, user.id);
+            if (githubPicture) setUserPicture(user.id, githubPicture);
         }
     }
     setGithubLogin.run(gh.login, finalId);
@@ -426,8 +553,23 @@ app.patch("/me", async (c) => {
         avatar = body.avatar.trim();
     }
 
+    let picture: Picture | null | undefined;
+    if (body.picture === null) {
+        picture = null;
+    } else if (body.picture === "github") {
+        const githubId = (getGithubIdOf.get(user.id) as { github_id: number | null }).github_id;
+        if (githubId === null) return c.json({ error: "sign in with GitHub to use your GitHub picture" }, 400);
+        picture = await fetchGithubPicture(githubId);
+        if (!picture) return c.json({ error: "couldn't get your GitHub picture, try again in a bit" }, 502);
+    } else if (body.picture !== undefined) {
+        const parsed = pictureFromDataUrl(body.picture);
+        if (typeof parsed === "string") return c.json({ error: parsed }, 400);
+        picture = parsed;
+    }
+
     updateUser.run(name, color, avatar, user.id);
-    const updated: User = { id: user.id, name, color, avatar, github: user.github };
+    if (picture !== undefined) setUserPicture(user.id, picture);
+    const updated = getUserById.get(user.id) as User;
 
     let touched = false;
     for (const [conn, u] of connectionUser) {
@@ -436,6 +578,19 @@ app.patch("/me", async (c) => {
     if (touched) for (const room of rooms.values()) broadcastPresence(room);
 
     return c.json(updated);
+});
+
+app.get("/pictures/:hash", (c) => {
+    const hash = c.req.param("hash");
+    const row = /^[0-9a-f]{64}$/.test(hash) ? getPictureByHash.get(hash) as Picture | undefined : undefined;
+    if (!row) return c.json({ error: "no such picture" }, 404);
+    return c.body(new Uint8Array(row.data), 200, {
+        "content-type": row.mime,
+        "cache-control": "public, max-age=31536000, immutable",
+        "x-content-type-options": "nosniff",
+        "content-security-policy": "default-src 'none'; sandbox",
+        "cross-origin-resource-policy": "cross-origin",
+    });
 });
 
 app.get("/jams", async (c) => {

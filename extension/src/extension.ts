@@ -69,6 +69,7 @@ interface Identity {
     name: string;
     color: string;
     avatar: string | null,
+    picture: string | null;
     github: string | null;
 }
 
@@ -83,6 +84,7 @@ interface OnlineUser {
     name: string;
     color: string;
     avatar: string | null;
+    picture: string | null;
 }
 
 interface MyJam {
@@ -105,8 +107,8 @@ async function ensureIdentity(context: vscode.ExtensionContext): Promise<Identit
     if (existingToken) {
         const res = await fetch(`${serverUrl()}/me`, { headers: { authorization: `Bearer ${existingToken}` } });
         if (res.ok) {
-            const user = await res.json() as { id: string; name: string; color: string; avatar: string | null; github: string | null };
-            return { userId: user.id, token: existingToken, name: user.name, color: user.color, avatar: user.avatar ?? null, github: user.github ?? null };
+            const user = await res.json() as { id: string; name: string; color: string; avatar: string | null; picture: string | null; github: string | null };
+            return { userId: user.id, token: existingToken, name: user.name, color: user.color, avatar: user.avatar ?? null, picture: user.picture ?? null, github: user.github ?? null };
         }
     }
 
@@ -117,7 +119,7 @@ async function ensureIdentity(context: vscode.ExtensionContext): Promise<Identit
     });
     if (!res.ok) throw new Error(`server said ${res.status}`);
     const created = await res.json() as Identity;
-    const identity = { ...created, avatar: created.avatar ?? null, github: null };
+    const identity = { ...created, avatar: created.avatar ?? null, picture: null, github: null };
     await context.secrets.store(tokenKey(), identity.token);
     return identity;
 }
@@ -831,8 +833,15 @@ class JamStatusBar implements vscode.Disposable {
     }
 }
 
+interface ProfileInput {
+    name: string;
+    color: string;
+    avatar: string | null;
+    picture?: string | null;
+}
+
 interface SidebarState {
-    me: { id: string; name: string; color: string; avatar: string | null; github: string | null } | null;
+    me: { id: string; name: string; color: string; avatar: string | null; picture: string | null; github: string | null } | null;
     serverReachable: boolean;
     serverUrl: string;
     folderName: string | null;
@@ -841,6 +850,7 @@ interface SidebarState {
     connectedAt: number | null;
     online: OnlineUser[];
     myJams: MyJam[] | null;
+    pictures: Record<string, string>;
     colors: string[];
     emojis: string[];
 }
@@ -852,7 +862,7 @@ interface SidebarActions {
     copyInviteCode(): Promise<void>;
     copyInviteLink(): Promise<void>;
     openJam(jamId: string): Promise<void>;
-    saveProfile(profile: { name: string; color: string; avatar: string | null }): Promise<string | null>;
+    saveProfile(profile: ProfileInput): Promise<string | null>;
     reconnect(): Promise<void>;
     refreshJams(): Promise<void>;
     openFolder(): Promise<void>;
@@ -869,7 +879,7 @@ type Incoming =
     | { type: "copyInviteCode" }
     | { type: "copyInviteLink" }
     | { type: "openJam"; jamId: string }
-    | { type: "saveProfile"; name: string; color: string; avatar: string | null }
+    | ({ type: "saveProfile" } & ProfileInput)
     | { type: "reconnect" }
     | { type: "refreshJams" }
     | { type: "openFolder" }
@@ -939,7 +949,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
             case "copyInviteLink": return this.actions.copyInviteLink();
             case "openJam": return this.actions.openJam(msg.jamId);
             case "saveProfile": {
-                const error = await this.actions.saveProfile({ name: msg.name, color: msg.color, avatar: msg.avatar });
+                const error = await this.actions.saveProfile({ name: msg.name, color: msg.color, avatar: msg.avatar, picture: msg.picture });
                 post({ type: "profileResult", error });
                 return;
             }
@@ -962,7 +972,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
             <html lang="en">
                 <head>
                     <meta charset="UTF-8">
-                    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; script-src 'nonce-${nonce}';">
+                    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; img-src data: https://github.com https://avatars.githubusercontent.com; script-src 'nonce-${nonce}';">
                     <meta name="viewport" content="width=device-width, initial-scale=1.0">
                     <link rel="stylesheet" href="${css}">
                     <title>Jamboree</title>
@@ -993,9 +1003,45 @@ export function activate(context: vscode.ExtensionContext) {
     let myJams: MyJam[] | null = null;
     let pendingAnnounce: "joined" | "created" | null = null;
 
+    const pictureCache = new Map<string, string>();
+    const pictureFailedAt = new Map<string, number>();
+    const pictureLoading = new Set<string>();
+
+    function picturesFor(hashes: (string | null | undefined)[]): Record<string, string> {
+        const out: Record<string, string> = {};
+        for (const hash of hashes) {
+            if (!hash) continue;
+            const cached = pictureCache.get(hash);
+            if (cached) out[hash] = cached;
+            else void loadPicture(hash);
+        }
+        return out;
+    }
+
+    async function loadPicture(hash: string) {
+        if (!/^[0-9a-f]{64}$/.test(hash) || pictureLoading.has(hash)) return;
+        if (Date.now() - (pictureFailedAt.get(hash) ?? 0) < 60_000) return;
+        pictureLoading.add(hash);
+        try {
+            const res = await fetch(`${serverUrl()}/pictures/${hash}`, { signal: AbortSignal.timeout(10_000) });
+            const type = res.headers.get("content-type") ?? "";
+            if (!res.ok || !/^image\/(png|jpeg|webp|gif)$/.test(type)) throw new Error(`server said ${res.status}`);
+            const bytes = Buffer.from(await res.arrayBuffer());
+            if (bytes.length > 512 * 1024) throw new Error("picture too big");
+            if (pictureCache.size >= 200) pictureCache.delete(pictureCache.keys().next().value!);
+            pictureCache.set(hash, `data:${type};base64,${bytes.toString("base64")}`);
+            pictureFailedAt.delete(hash);
+            changed();
+        } catch {
+            pictureFailedAt.set(hash, Date.now());
+        } finally {
+            pictureLoading.delete(hash);
+        }
+    }
+
     function sidebarState(): SidebarState {
         return {
-            me: identity ? { id: identity.userId, name: identity.name, color: identity.color, avatar: identity.avatar, github: identity.github } : null,
+            me: identity ? { id: identity.userId, name: identity.name, color: identity.color, avatar: identity.avatar, picture: identity.picture, github: identity.github } : null,
             serverReachable,
             serverUrl: serverUrl(),
             folderName: folder?.name ?? null,
@@ -1004,6 +1050,7 @@ export function activate(context: vscode.ExtensionContext) {
             connectedAt,
             online,
             myJams,
+            pictures: picturesFor([identity?.picture, ...online.map((u) => u.picture)]),
             colors: COLORS,
             emojis: EMOJIS,
         }
@@ -1415,7 +1462,7 @@ export function activate(context: vscode.ExtensionContext) {
         await switchToJam(target, binding, "joined");
     }
 
-    async function saveProfile(profile: { name: string; color: string; avatar: string | null }): Promise<string | null> {
+    async function saveProfile(profile: ProfileInput): Promise<string | null> {
         let res: Response;
         try {
             res = await api("PATCH", "/me", profile);
@@ -1426,8 +1473,8 @@ export function activate(context: vscode.ExtensionContext) {
             const body = await res.json().catch(() => ({})) as { error?: string };
             return body.error ? body.error.charAt(0).toUpperCase() + body.error.slice(1) + "." : `The server refused (${res.status}).`;
         }
-        const user = await res.json() as { name: string; color: string; avatar: string | null };
-        if (identity) identity = { ...identity, name: user.name, color: user.color, avatar: user.avatar };
+        const user = await res.json() as { name: string; color: string; avatar: string | null; picture: string | null };
+        if (identity) identity = { ...identity, name: user.name, color: user.color, avatar: user.avatar, picture: user.picture ?? null };
         changed();
         return null;
     }
@@ -1451,7 +1498,7 @@ export function activate(context: vscode.ExtensionContext) {
         try {
             const res = await api("POST", "/auth/github", { accessToken: github.accessToken });
             const body = await res.json().catch(() => ({})) as {
-                user?: { id: string; name: string; color: string; avatar: string | null; github: string | null };
+                user?: { id: string; name: string; color: string; avatar: string | null; picture: string | null; github: string | null };
                 merged?: boolean;
                 error?: string;
             };
@@ -1460,7 +1507,7 @@ export function activate(context: vscode.ExtensionContext) {
                 return;
             }
             const me = await getIdentity();
-            identity = { ...me, userId: body.user.id, name: body.user.name, color: body.user.color, avatar: body.user.avatar, github: body.user.github };
+            identity = { ...me, userId: body.user.id, name: body.user.name, color: body.user.color, avatar: body.user.avatar, picture: body.user.picture ?? null, github: body.user.github };
             changed();
             void refreshJams();
             vscode.window.showInformationMessage(body.merged

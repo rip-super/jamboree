@@ -12,7 +12,8 @@
         "Other"
     ],
     "activationEvents": [
-        "onStartupFinished"
+        "onStartupFinished",
+        "onUri"
     ],
     "main": "./dist/extension.js",
     "contributes": {
@@ -30,6 +31,11 @@
             {
                 "command": "jamboree.leaveJam",
                 "title": "Leave Jam",
+                "category": "Jamboree"
+            },
+            {
+                "command": "jamboree.copyInviteLink",
+                "title": "Copy Invite Link",
                 "category": "Jamboree"
             },
             {
@@ -95,6 +101,10 @@
                 },
                 {
                     "command": "jamboree.leaveJam",
+                    "when": "jamboree.inJam"
+                },
+                {
+                    "command": "jamboree.copyInviteLink",
                     "when": "jamboree.inJam"
                 },
                 {

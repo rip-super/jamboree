@@ -160,12 +160,13 @@
         </section>` : ""}
 
         <section class="section">
-            <h3 class="heading">Invite code</h3>
+            <h3 class="heading">Invite friends</h3>
+            <button class="btn btn-block" data-action="copyInviteLink">Copy invite link</button>
             <div class="invite">
                 <code class="code">${esc(jam.inviteCode)}</code>
-                <button class="btn btn-secondary" data-action="copyInviteCode">Copy</button>
+                <button class="btn btn-secondary" data-action="copyInviteCode">Copy code</button>
             </div>
-            <p class="muted small">Anyone with this code can join and edit.</p>
+            <p class="muted small">Anyone with the link or code can join and edit.</p>
         </section>
 
         <section class="section">

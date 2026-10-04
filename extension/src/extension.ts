@@ -832,6 +832,7 @@ interface SidebarActions {
     joinJam(code: string): Promise<{ ok: boolean; error: string | null }>;
     leaveJam(): Promise<void>;
     copyInviteCode(): Promise<void>;
+    copyInviteLink(): Promise<void>;
     openJam(jamId: string): Promise<void>;
     saveProfile(profile: { name: string; color: string; avatar: string | null }): Promise<string | null>;
     reconnect(): Promise<void>;
@@ -848,6 +849,7 @@ type Incoming =
     | { type: "joinJam"; code: string }
     | { type: "leaveJam" }
     | { type: "copyInviteCode" }
+    | { type: "copyInviteLink" }
     | { type: "openJam"; jamId: string }
     | { type: "saveProfile"; name: string; color: string; avatar: string | null }
     | { type: "reconnect" }
@@ -916,6 +918,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
             }
             case "leaveJam": return this.actions.leaveJam();
             case "copyInviteCode": return this.actions.copyInviteCode();
+            case "copyInviteLink": return this.actions.copyInviteLink();
             case "openJam": return this.actions.openJam(msg.jamId);
             case "saveProfile": {
                 const error = await this.actions.saveProfile({ name: msg.name, color: msg.color, avatar: msg.avatar });
@@ -993,6 +996,7 @@ export function activate(context: vscode.ExtensionContext) {
         joinJam: (code) => joinByCode(code),
         leaveJam: () => leaveJam(),
         copyInviteCode: () => copyInviteCode(),
+        copyInviteLink: () => copyInviteLink(),
         openJam: (jamId) => openJam(jamId),
         saveProfile: (profile) => saveProfile(profile),
         reconnect: () => reconnect(),
@@ -1205,8 +1209,11 @@ export function activate(context: vscode.ExtensionContext) {
 
     function announce(binding: JamBinding, action: "joined" | "created") {
         if (action === "created") {
-            vscode.window.showInformationMessage(`jamboree: created "${binding.name}". Invite code: ${binding.inviteCode}`, "Copy Code")
-                .then((pick) => { if (pick) vscode.env.clipboard.writeText(binding.inviteCode); });
+            vscode.window.showInformationMessage(`jamboree: created "${binding.name}". Invite code: ${binding.inviteCode}`, "Copy Link", "Copy Code")
+                .then((pick) => {
+                    if (pick === "Copy Link") vscode.env.clipboard.writeText(inviteLink(binding.inviteCode));
+                    if (pick === "Copy Code") vscode.env.clipboard.writeText(binding.inviteCode);
+                });
         } else {
             vscode.window.showInformationMessage(`jamboree: joined "${binding.name}"`);
         }
@@ -1215,7 +1222,6 @@ export function activate(context: vscode.ExtensionContext) {
     async function switchToJam(target: FolderChoice, binding: JamBinding, action: "joined" | "created") {
         if (folder && pathKey(target.uri.fsPath) === pathKey(folder.uri.fsPath)) {
             await begin(folder, binding);
-            void vscode.commands.executeCommand("workbench.view.explorer");
             announce(binding, action);
             return;
         }
@@ -1258,9 +1264,9 @@ export function activate(context: vscode.ExtensionContext) {
         }
     }
 
-    async function joinByCode(rawCode: string): Promise<{ ok: boolean; error: string | null }> {
+    async function joinByCode(rawCode: string, switching = false): Promise<{ ok: boolean; error: string | null }> {
         const code = rawCode.trim();
-        if (current) return { ok: false, error: `You're already in "${current.name}". Leave it first.` };
+        if (current && !switching) return { ok: false, error: `You're already in "${current.name}". Leave it first.` };
 
         let res: Response;
         try {
@@ -1282,6 +1288,9 @@ export function activate(context: vscode.ExtensionContext) {
 
         const target = await chooseJamFolder(jam.name, "join");
         if (!target) return { ok: false, error: null };
+        if (current && folder && pathKey(target.uri.fsPath) === pathKey(folder.uri.fsPath)) {
+            return { ok: false, error: `That folder is already syncing "${current.name}". Pick a different one.` };
+        }
         if (!target.isNew && !await confirmFolderShare(target.uri, folderLabel(target.uri), jam.name)) return { ok: false, error: null };
         await switchToJam(target, binding, "joined");
         return { ok: true, error: null };
@@ -1311,6 +1320,55 @@ export function activate(context: vscode.ExtensionContext) {
         }
         await vscode.env.clipboard.writeText(current.inviteCode);
         vscode.window.showInformationMessage(`jamboree: copied invite code ${current.inviteCode}`);
+    }
+
+    function inviteLink(code: string): string {
+        return `${vscode.env.uriScheme}://${context.extension.id}/join?code=${encodeURIComponent(code)}`;
+    }
+
+    async function copyInviteLink() {
+        if (!current) {
+            vscode.window.showErrorMessage("jamboree: you're not in a jam");
+            return;
+        }
+        await vscode.env.clipboard.writeText(inviteLink(current.inviteCode));
+        vscode.window.showInformationMessage(`jamboree: copied the invite link for "${current.name}"`);
+    }
+
+    async function joinFromLink(code: string) {
+        let res: Response;
+        try {
+            res = await api("GET", `/invites/${encodeURIComponent(code)}`);
+        } catch {
+            vscode.window.showErrorMessage(`jamboree: couldn't reach the server at ${serverUrl()} to open that invite`);
+            return;
+        }
+        if (res.status === 404) {
+            vscode.window.showErrorMessage(`jamboree: that invite link doesn't work. No jam has the code "${code}".`);
+            return;
+        }
+        if (!res.ok) {
+            vscode.window.showErrorMessage(`jamboree: couldn't open that invite (server said ${res.status})`);
+            return;
+        }
+        const jam = await res.json() as { jamId: string; name: string; inviteCode: string };
+
+        if (current?.jamId === jam.jamId) {
+            await vscode.commands.executeCommand(`${SidebarProvider.viewId}.focus`);
+            vscode.window.showInformationMessage(`jamboree: you're already in "${jam.name}"`);
+            return;
+        }
+        if (current) {
+            const ok = await vscode.window.showWarningMessage(
+                `You're in "${current.name}". Switch to "${jam.name}"?`,
+                { modal: true, detail: `"${current.name}" keeps its folder, and you can get back to it from Your jams.` },
+                "Switch",
+            );
+            if (ok !== "Switch") return;
+        }
+
+        const result = await joinByCode(jam.inviteCode, true);
+        if (result.error) vscode.window.showErrorMessage(`jamboree: ${result.error}`);
     }
 
     async function openJam(jamId: string) {
@@ -1434,6 +1492,7 @@ export function activate(context: vscode.ExtensionContext) {
         const items: Item[] = [];
         if (current) {
             items.push(
+                { label: "$(link) Copy invite link", run: copyInviteLink },
                 { label: "$(copy) Copy invite code", description: current.inviteCode, run: copyInviteCode },
                 { label: "$(sign-out) Leave jam", run: leaveJam },
             );
@@ -1494,6 +1553,25 @@ export function activate(context: vscode.ExtensionContext) {
 
         vscode.commands.registerCommand("jamboree.leaveJam", leaveJam),
         vscode.commands.registerCommand("jamboree.copyInviteCode", copyInviteCode),
+        vscode.commands.registerCommand("jamboree.copyInviteLink", copyInviteLink),
+
+        vscode.window.registerUriHandler({
+            handleUri(uri: vscode.Uri) {
+                vscode.window.showInformationMessage(`jamboree: got link ${uri.toString()}`);
+
+                if (uri.path.replace(/\/+$/, "") !== "/join") {
+                    vscode.window.showErrorMessage("jamboree: that link isn't a Jamboree invite");
+                    return;
+                }
+                const code = new URLSearchParams(uri.query).get("code")?.trim();
+                if (!code) {
+                    vscode.window.showErrorMessage("jamboree: that invite link is missing its code");
+                    return;
+                }
+                void joinFromLink(code);
+            },
+        }),
+
         vscode.commands.registerCommand("jamboree.editProfile", () => sidebar.revealProfileEditor()),
         vscode.commands.registerCommand("jamboree.showMenu", showMenu),
         vscode.commands.registerCommand("jamboree.reconnect", reconnect),

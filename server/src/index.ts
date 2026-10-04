@@ -149,7 +149,6 @@ function isSingleEmoji(s: string): boolean {
     return s.length <= 16 && [...segmenter.segment(s)].length === 1 && PICTOGRAPHIC.test(s);
 }
 
-const GITUHB_API = "https://api.github.com";
 const getGithubIdOf = db.prepare("SELECT github_id FROM users WHERE id = ?");
 const getUserByGithubId = db.prepare("SELECT id FROM users WHERE github_id = ?");
 const linkGithub = db.prepare("UPDATE users SET github_id = ?, github_login = ?, name = ? WHERE id = ?");
@@ -161,7 +160,7 @@ type GithubUser = { id: number; login: string; name: string | null };
 async function fetchGithubUser(accessToken: string): Promise<GithubUser | "rejected" | "unreachable"> {
     let res: Response;
     try {
-        res = await fetch(`${GITUHB_API}/user`, {
+        res = await fetch("https://api.github.com/user", {
             headers: { authorization: `Bearer ${accessToken}`, accept: "application/vnd.github+json", "user-agent": "jamboree-server" },
             signal: AbortSignal.timeout(10_000),
         });
@@ -472,6 +471,15 @@ app.post("/jams", async (c) => {
     insertJam.run(id, name, user.id, inviteCode, now);
     insertMember.run(id, user.id, "owner", now);
     return c.json({ jamId: id, name, inviteCode });
+});
+
+app.get("/invites/:code", (c) => {
+    const user = userFromRequest(c);
+    if (!user) return c.json({ error: "invalid token" }, 401);
+
+    const jam = getJamByCode.get(c.req.param("code").trim()) as { id: string; name: string; invite_code: string } | undefined;
+    if (!jam) return c.json({ error: "invalid code" }, 404);
+    return c.json({ jamId: jam.id, name: jam.name, inviteCode: jam.invite_code });
 });
 
 app.post("/jams/join", async (c) => {

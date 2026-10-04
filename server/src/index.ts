@@ -1,5 +1,7 @@
-import { Hono } from "hono";
+import { Hono, type Context, type MiddlewareHandler } from "hono";
+import type { WSContext } from "hono/ws";
 import { serve } from "@hono/node-server";
+import { getConnInfo } from "@hono/node-server/conninfo";
 import { createNodeWebSocket } from "@hono/node-ws";
 import * as Y from "yjs";
 import Database from "better-sqlite3";
@@ -407,6 +409,7 @@ function loadRoom(jamId: string): JamRoom {
 
     room = { docs: new Map(), snapshots: new Map(), peers: new Set() };
     for (const row of db.prepare("SELECT path, state FROM docs WHERE jam_id = ? AND kind = 'live'").all(jamId) as { path: string; state: Buffer }[]) {
+        if (!isSafePath(row.path) || isAlwaysLocal(row.path)) continue;
         const doc = new Y.Doc();
         Y.applyUpdate(doc, row.state);
         room.docs.set(row.path, doc);
@@ -414,6 +417,7 @@ function loadRoom(jamId: string): JamRoom {
     for (const row of db.prepare(
         "SELECT sp.path as path, b.data as data FROM snapshot_pointers sp JOIN blobs b ON b.hash = sp.hash WHERE sp.jam_id = ?"
     ).all(jamId) as { path: string; data: Buffer }[]) {
+        if (!isSafePath(row.path) || isAlwaysLocal(row.path)) continue;
         room.snapshots.set(row.path, row.data);
     }
     rooms.set(jamId, room);
@@ -453,6 +457,60 @@ function dropRoomIfEmpty(jamId: string) {
         console.log(`room ${jamId} emptied, dropped from memory`);
     }
 }
+
+const MIN_PROTOCOL = 1;
+const ALWAYS_LOCAL = new Set(["node_modules", ".git", ".vscode", ".jamboree"]);
+
+function comparableSegment(segment: string): string {
+    return segment.normalize("NFC").replace(/\p{Default_Ignorable_Code_Point}/gu, "").replace(/[. ]+$/, "").toLowerCase();
+}
+
+function isAlwaysLocal(path: string): boolean {
+    const segments = path.split("/").map(comparableSegment);
+    if (segments.some((segment) => ALWAYS_LOCAL.has(segment))) return true;
+    return segments[segments.length - 1].startsWith(".env");
+}
+
+function isSafePath(path: unknown): path is string {
+    if (typeof path !== "string" || path.length === 0 || path.length > 1024) return false;
+    if (path.startsWith("/") || /[\\:\u0000-\u001f\u007f]/.test(path)) return false;
+    return path.split("/").every((segment) => segment.replace(/[. ]+$/, "") !== "");
+}
+
+function clientIp(c: Context): string {
+    const direct = getConnInfo(c).remote.address ?? "unknown";
+    const fromThisMachine = direct === "127.0.0.1" || direct === "::1" || direct === "::ffff:127.0.0.1";
+    return (fromThisMachine && c.req.header("cf-connecting-ip")) || direct;
+}
+
+function rateLimit(limit: number, windowMs: number): MiddlewareHandler {
+    const hits = new Map<string, { count: number; resetAt: number }>();
+    setInterval(() => {
+        const now = Date.now();
+        for (const [ip, hit] of hits) if (hit.resetAt <= now) hits.delete(ip);
+    }, windowMs).unref();
+
+    return async (c, next) => {
+        const now = Date.now();
+        const ip = clientIp(c);
+        let hit = hits.get(ip);
+        if (!hit || hit.resetAt <= now) {
+            hit = { count: 0, resetAt: now + windowMs };
+            hits.set(ip, hit);
+        }
+        hit.count++;
+        if (hit.count > limit) {
+            const wait = Math.ceil((hit.resetAt - now) / 1000);
+            return c.json({ error: "too many tries, wait a few minutes and try again" }, 429, { "retry-after": String(wait) });
+        }
+        await next();
+    };
+}
+
+const joinLimit = rateLimit(30, 10 * 60000);
+app.use("/auth/guest", rateLimit(20, 60 * 60000));
+app.use("/jams/join", joinLimit);
+app.use("/invites/*", joinLimit);
 
 app.post("/auth/guest", async (c) => {
     const body = await c.req.json().catch(() => ({}));
@@ -651,7 +709,10 @@ app.post("/jams/join", async (c) => {
 });
 
 app.get("/jams/:id/stats", (c) => {
+    const user = userFromRequest(c);
+    if (!user) return c.json({ error: "invalid token" }, 401);
     const jamId = c.req.param("id");
+    if (!membershipOf.get(jamId, user.id)) return c.json({ error: "no such jam" }, 404);
     const live = (db.prepare("SELECT COALESCE(SUM(LENGTH(state)),0) as b FROM docs WHERE jam_id=? AND kind='live'").get(jamId) as { b: number }).b;
     const snap = (db.prepare(
         "SELECT COALESCE(SUM(b.stored_bytes),0) as b FROM snapshot_pointers sp JOIN blobs b ON b.hash = sp.hash WHERE sp.jam_id=?"
@@ -663,112 +724,149 @@ app.get("/jams/:id/stats", (c) => {
 });
 
 const connectionJam = new Map<object, string>();
+const PATH_MESSAGES = new Set(["request_state", "create", "update", "delete", "snapshot"]);
+
+function sendError(ws: WSContext, code: string, message: string) {
+    ws.send(JSON.stringify({ type: "error", code, message }));
+}
+
+function handleMessage(msg: any, raw: unknown, ws: WSContext) {
+    if (msg.type === "ping") {
+        ws.send(JSON.stringify({ type: "pong" }));
+        return;
+    }
+
+    if (msg.type === "auth") {
+        const user = userFromToken(typeof msg.token === "string" ? msg.token : null);
+        if (!user) {
+            sendError(ws, "unauthorized", "invalid session token");
+            return;
+        }
+        connectionUser.set(ws, user);
+        return;
+    }
+
+    const me = connectionUser.get(ws);
+
+    if (msg.type === "join_jam") {
+        if (typeof msg.protocol !== "number" || msg.protocol < MIN_PROTOCOL) {
+            sendError(ws, "outdated", "update Jamboree to keep jamming");
+            ws.close(4000, "outdated");
+            return;
+        }
+        if (!me) {
+            sendError(ws, "unauthorized", "send auth before join_jam");
+            return;
+        }
+        const jam = typeof msg.jamId === "string" ? getJamById.get(msg.jamId) as { id: string; name: string } | undefined : undefined;
+        if (!jam) {
+            sendError(ws, "no_such_jam", "that jam doesn't exist");
+            return;
+        }
+        if (!membershipOf.get(jam.id, me.id)) {
+            sendError(ws, "not_a_member", "join with an invite code first");
+            return;
+        }
+        const room = loadRoom(jam.id);
+        room.peers.add(ws);
+        connectionJam.set(ws, jam.id);
+
+        for (const [path, doc] of room.docs) {
+            const state = Y.encodeStateAsUpdate(doc);
+            ws.send(JSON.stringify({ type: "update", path, update: Buffer.from(state).toString("base64") }));
+        }
+        for (const [path, content] of room.snapshots) {
+            ws.send(JSON.stringify({ type: "snapshot", path, content: content.toString("base64") }));
+        }
+        ws.send(JSON.stringify({ type: "synced" }));
+        broadcastPresence(room);
+        return;
+    }
+
+    const jamId = connectionJam.get(ws);
+    if (!jamId || !me) return;
+    const room = rooms.get(jamId);
+    if (!room) return;
+
+    if (PATH_MESSAGES.has(msg.type) && (!isSafePath(msg.path) || isAlwaysLocal(msg.path))) {
+        sendError(ws, "bad_path", `the jam doesn't sync ${JSON.stringify(String(msg.path).slice(0, 200))}`);
+        return;
+    }
+
+    if (msg.type === "request_state") {
+        const doc = room.docs.get(msg.path);
+        if (doc) {
+            const state = Y.encodeStateAsUpdate(doc);
+            if (state.length > 2) {
+                ws.send(JSON.stringify({ type: "update", path: msg.path, update: Buffer.from(state).toString("base64") }));
+            }
+        }
+        return;
+    }
+
+    if (msg.type === "create") {
+        const doc = getDocInRoom(room, msg.path);
+        persistLive(jamId, msg.path, doc);
+        logEvent(jamId, msg.path, me.id, "create", null);
+        console.log(`[${jamId}] created ${msg.path}`);
+        for (const p of room.peers) if (p !== ws) p.send(raw);
+    }
+
+    if (msg.type === "update") {
+        const update = new Uint8Array(Buffer.from(msg.update, "base64"));
+        const doc = getDocInRoom(room, msg.path);
+        Y.applyUpdate(doc, update);
+        persistLive(jamId, msg.path, doc);
+        const { from, to } = Y.parseUpdateMeta(update);
+        logEvent(jamId, msg.path, me.id, "update", Buffer.from(update), {
+            from: Object.fromEntries(from),
+            to: Object.fromEntries(to),
+        });
+        console.log(`[${jamId}] update on ${msg.path} from clients:`, [...from.keys()]);
+        for (const p of room.peers) if (p !== ws) p.send(raw);
+    }
+
+    if (msg.type === "delete") {
+        room.docs.delete(msg.path);
+        room.snapshots.delete(msg.path);
+        deleteDocRow.run(jamId, msg.path);
+        removeSnapshot(jamId, msg.path);
+        logEvent(jamId, msg.path, me.id, "delete", null);
+        console.log(`[${jamId}] deleted ${msg.path}`);
+        for (const p of room.peers) if (p !== ws) p.send(raw);
+    }
+
+    if (msg.type === "snapshot") {
+        const content = Buffer.from(msg.content, "base64");
+        storeSnapshot(jamId, msg.path, content);
+        room.snapshots.set(msg.path, content);
+        logEvent(jamId, msg.path, me.id, "snapshot", content);
+        console.log(`[${jamId}] snapshot ${msg.path}, ${msg.content.length} b64 chars`);
+        for (const p of room.peers) if (p !== ws) p.send(raw);
+    }
+}
 
 app.get("/ws", upgradeWebSocket(() => ({
     onOpen: () => { },
 
     onMessage: (e, ws) => {
-        const msg = JSON.parse(e.data.toString());
-
-        if (msg.type === "ping") {
-            ws.send(JSON.stringify({ type: "pong" }));
+        let msg: any;
+        try {
+            msg = JSON.parse(e.data.toString());
+        } catch {
+            sendError(ws, "bad_message", "messages must be JSON");
+            return;
+        }
+        if (!msg || typeof msg !== "object" || typeof msg.type !== "string") {
+            sendError(ws, "bad_message", "messages need a type");
             return;
         }
 
-        if (msg.type === "auth") {
-            const user = userFromToken(msg.token);
-            if (!user) {
-                ws.send(JSON.stringify({ type: "error", code: "unauthorized", message: "invalid session token" }));
-                return;
-            }
-            connectionUser.set(ws, user);
-            return;
-        }
-
-        const me = connectionUser.get(ws);
-
-        if (msg.type === "join_jam") {
-            if (!me) {
-                ws.send(JSON.stringify({ type: "error", code: "unauthorized", message: "send auth before join_jam" }));
-                return;
-            }
-            const jam = getJamById.get(msg.jamId) as { id: string; name: string } | undefined;
-            if (!jam) {
-                ws.send(JSON.stringify({ type: "error", code: "no_such_jam", message: "that jam doesn't exist" }));
-                return;
-            }
-            insertMember.run(jam.id, me.id, "editor", Date.now());
-            const room = loadRoom(msg.jamId);
-            room.peers.add(ws);
-            connectionJam.set(ws, msg.jamId);
-
-            for (const [path, doc] of room.docs) {
-                const state = Y.encodeStateAsUpdate(doc);
-                ws.send(JSON.stringify({ type: "update", path, update: Buffer.from(state).toString("base64") }));
-            }
-            for (const [path, content] of room.snapshots) {
-                ws.send(JSON.stringify({ type: "snapshot", path, content: content.toString("base64") }));
-            }
-            ws.send(JSON.stringify({ type: "synced" }));
-            broadcastPresence(room);
-            return;
-        }
-
-        const jamId = connectionJam.get(ws);
-        if (!jamId || !me) return;
-        const room = rooms.get(jamId);
-        if (!room) return;
-
-        if (msg.type === "request_state") {
-            const doc = room.docs.get(msg.path);
-            if (doc) {
-                const state = Y.encodeStateAsUpdate(doc);
-                if (state.length > 2) {
-                    ws.send(JSON.stringify({ type: "update", path: msg.path, update: Buffer.from(state).toString("base64") }));
-                }
-            }
-            return;
-        }
-
-        if (msg.type === "create") {
-            const doc = getDocInRoom(room, msg.path);
-            persistLive(jamId, msg.path, doc);
-            logEvent(jamId, msg.path, me.id, "create", null);
-            console.log(`[${jamId}] created ${msg.path}`);
-            for (const p of room.peers) if (p !== ws) p.send(e.data);
-        }
-
-        if (msg.type === "update") {
-            const update = new Uint8Array(Buffer.from(msg.update, "base64"));
-            const doc = getDocInRoom(room, msg.path);
-            Y.applyUpdate(doc, update);
-            persistLive(jamId, msg.path, doc);
-            const { from, to } = Y.parseUpdateMeta(update);
-            logEvent(jamId, msg.path, me.id, "update", Buffer.from(update), {
-                from: Object.fromEntries(from),
-                to: Object.fromEntries(to),
-            });
-            console.log(`[${jamId}] update on ${msg.path} from clients:`, [...from.keys()]);
-            for (const p of room.peers) if (p !== ws) p.send(e.data);
-        }
-
-        if (msg.type === "delete") {
-            room.docs.delete(msg.path);
-            room.snapshots.delete(msg.path);
-            deleteDocRow.run(jamId, msg.path);
-            removeSnapshot(jamId, msg.path);
-            logEvent(jamId, msg.path, me.id, "delete", null);
-            console.log(`[${jamId}] deleted ${msg.path}`);
-            for (const p of room.peers) if (p !== ws) p.send(e.data);
-        }
-
-        if (msg.type === "snapshot") {
-            const content = Buffer.from(msg.content, "base64");
-            storeSnapshot(jamId, msg.path, content);
-            room.snapshots.set(msg.path, content);
-            logEvent(jamId, msg.path, me.id, "snapshot", content);
-            console.log(`[${jamId}] snapshot ${msg.path}, ${msg.content.length} b64 chars`);
-            for (const p of room.peers) if (p !== ws) p.send(e.data);
+        try {
+            handleMessage(msg, e.data, ws);
+        } catch (err) {
+            console.error(`couldn't handle a ${msg.type} message:`, err);
+            sendError(ws, "bad_message", `couldn't handle that ${msg.type} message`);
         }
     },
 

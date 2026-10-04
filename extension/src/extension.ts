@@ -32,8 +32,27 @@ const BINDINGS_KEY = "jamboree.bindings";
 const SNAPSHOT_SIZE_LIMIT = 2 * 1024 * 1024;
 const HEARTBEAT_MS = 30_000;
 
+const PROTOCOL_VERSION = 1;
+
 const IGNORE = ["node_modules", ".git", ".vscode", ".jamboree"];
+const ALWAYS_LOCAL = new Set(["node_modules", ".git", ".vscode", ".jamboree"]);
 let gitignore = ignoreLib();
+
+function comparableSegment(segment: string): string {
+    return segment.normalize("NFC").replace(/\p{Default_Ignorable_Code_Point}/gu, "").replace(/[. ]+$/, "").toLowerCase();
+}
+
+function isAlwaysLocal(path: string): boolean {
+    const segments = path.split("/").map(comparableSegment);
+    if (segments.some((segment) => ALWAYS_LOCAL.has(segment))) return true;
+    return segments[segments.length - 1].startsWith(".env");
+}
+
+function isSafePath(path: unknown): path is string {
+    if (typeof path !== "string" || path.length === 0 || path.length > 1024) return false;
+    if (path.startsWith("/") || /[\\:\u0000-\u001f\u007f]/.test(path)) return false;
+    return path.split("/").every((segment) => segment.replace(/[. ]+$/, "") !== "");
+}
 
 const CONFLICTS_DIR = ".jamboree/conflicts";
 const MISSING = "\u2205";
@@ -151,9 +170,7 @@ function classify(path: string, bytes: Uint8Array): "live" | "snapshot" {
 
 function isIgnored(path: string): boolean {
     if (path === "jam.json") return false;
-    const segments = path.split("/");
-    if (segments.some((seg) => IGNORE.includes(seg))) return true;
-    if (segments[segments.length - 1].startsWith(".env")) return true;
+    if (!isSafePath(path) || isAlwaysLocal(path)) return true;
     if (gitignore.ignores(path)) return true;
     return jamConfig.local.some((pattern) => minimatch(path, pattern));
 }
@@ -200,7 +217,8 @@ function folderLabel(uri: vscode.Uri): string {
 }
 
 interface SyncHooks {
-    onJamGone(): void,
+    onJamGone(reason: "deleted" | "not_member"): void,
+    onOutdated(): void;
     onConnection(state: Connection): void;
     onPresence(online: OnlineUser[]): void;
 }
@@ -286,6 +304,11 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         return rel.startsWith("..") || rel === uri.fsPath ? null : rel;
     }
 
+    function jamUri(path: string): vscode.Uri | null {
+        if (!isSafePath(path) || isAlwaysLocal(path)) return null;
+        return vscode.Uri.joinPath(folder.uri, path);
+    }
+
     function send(msg: unknown) {
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
     }
@@ -299,14 +322,18 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     }
 
     async function writeBinaryToDisk(path: string, bytes: Uint8Array) {
+        const uri = jamUri(path);
+        if (!uri) return;
         applyingDisk.add(path);
-        await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(folder.uri, path), bytes);
+        await vscode.workspace.fs.writeFile(uri, bytes);
         setTimeout(() => applyingDisk.delete(path), 50);
     }
 
     async function writeToDisk(path: string, content: string) {
+        const uri = jamUri(path);
+        if (!uri) return;
         applyingDisk.add(path);
-        await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(folder.uri, path), encoder.encode(content));
+        await vscode.workspace.fs.writeFile(uri, encoder.encode(content));
         setTimeout(() => applyingDisk.delete(path), 50);
     }
 
@@ -507,7 +534,8 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 classification.delete(path);
                 docs.delete(path);
                 delete liveBaseline[path];
-                await vscode.workspace.fs.delete(vscode.Uri.joinPath(folder.uri, path));
+                const uri = jamUri(path);
+                if (uri) await vscode.workspace.fs.delete(uri);
                 continue;
             }
             if (localHash === baselineHash && remoteHash === baselineHash) { adoptRemote(path, remote!); continue; }
@@ -603,7 +631,12 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     }
 
     ws.addEventListener("message", (e) => {
-        const msg = JSON.parse(e.data.toString());
+        let msg;
+        try {
+            msg = JSON.parse(e.data.toString());
+        } catch {
+            return;
+        }
 
         if (msg.type === "pong") {
             answered = true;
@@ -624,9 +657,18 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             return;
         }
 
-        if (msg.type === "error" && msg.code === "no_such_jam") {
-            hooks.onJamGone();
+        if (msg.type === "error") {
+            if (msg.code === "no_such_jam") hooks.onJamGone("deleted");
+            else if (msg.code === "not_a_member") hooks.onJamGone("not_member");
+            else if (msg.code === "outdated") {
+                shutdown();
+                ws.close();
+                hooks.onOutdated();
+            }
+            return;
         }
+
+        if (["create", "update", "delete", "snapshot"].includes(msg.type) && (!isSafePath(msg.path) || isAlwaysLocal(msg.path))) return;
 
         if (!reconciled && msg.type === "update") {
             const rawUpdate = new Uint8Array(Buffer.from(msg.update, "base64"));
@@ -660,9 +702,12 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             classification.delete(msg.path);
             lastSnapshotHash.delete(msg.path);
             touchBaseline(msg.path, null);
-            applyingDisk.add(msg.path);
-            vscode.workspace.fs.delete(vscode.Uri.joinPath(folder.uri, msg.path))
-                .then(() => setTimeout(() => applyingDisk.delete(msg.path), 50));
+            const uri = jamUri(msg.path);
+            if (uri) {
+                applyingDisk.add(msg.path);
+                vscode.workspace.fs.delete(uri)
+                    .then(() => setTimeout(() => applyingDisk.delete(msg.path), 50));
+            }
         }
 
         if (msg.type === "snapshot") {
@@ -678,7 +723,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     ws.addEventListener("open", () => {
         opened = true;
         send({ type: "auth", token });
-        send({ type: "join_jam", jamId: jam.jamId });
+        send({ type: "join_jam", jamId: jam.jamId, protocol: PROTOCOL_VERSION });
     });
 
     ws.addEventListener("error", () => { });
@@ -1174,7 +1219,7 @@ export function activate(context: vscode.ExtensionContext) {
         if (current !== binding) return;
 
         session = startSync(f, binding, context, me.token, {
-            onJamGone: () => {
+            onJamGone: (reason) => {
                 session?.dispose();
                 session = null;
                 current = null;
@@ -1182,7 +1227,17 @@ export function activate(context: vscode.ExtensionContext) {
                 void setBinding(f.uri.fsPath, null);
                 changed();
                 void refreshJams();
-                vscode.window.showErrorMessage(`jamboree: "${binding.name}" no longer exists on the server, so you've been disconnected. Your files are untouched.`);
+                vscode.window.showErrorMessage(reason === "deleted"
+                    ? `jamboree: "${binding.name}" no longer exists on the server, so you've been disconnected. Your files are untouched.`
+                    : `jamboree: you're not a member of "${binding.name}" anymore, so you've been disconnected. Your files are untouched. Ask for a new invite to rejoin.`);
+            },
+            onOutdated: () => {
+                if (current !== binding) return;
+                session = null;
+                connection = "disconnected";
+                online = [];
+                changed();
+                vscode.window.showErrorMessage("jamboree: the server needs a newer version of Jamboree. Update the extension, then reconnect.");
             },
             onConnection: (state) => {
                 if (current !== binding) return;
@@ -1311,7 +1366,7 @@ export function activate(context: vscode.ExtensionContext) {
 
         if (!target.isNew) {
             const ok = await vscode.window.showWarningMessage(
-                `Everything in "${folderLabel(target.uri)}" (except node_modules, .git and anything in .gitignore) will be shared with anyone who joins this jam.`,
+                `Everything in "${folderLabel(target.uri)}" (except node_modules, .git, .vscode, .env files and anything in .gitignore) will be shared with anyone who joins this jam.`,
                 { modal: true },
                 "Create Jam",
             );
@@ -1340,6 +1395,7 @@ export function activate(context: vscode.ExtensionContext) {
             return { ok: false, error: `Couldn't reach the server at ${serverUrl()}.` };
         }
         if (res.status === 404) return { ok: false, error: "No jam has that invite code. Check it and try again." };
+        if (res.status === 429) return { ok: false, error: "Too many join attempts. Wait a few minutes and try again." };
         if (!res.ok) return { ok: false, error: `The server refused (${res.status}).` };
         const jam = await res.json() as { jamId: string; name: string; inviteCode?: string };
         const binding: JamBinding = { jamId: jam.jamId, name: jam.name, inviteCode: jam.inviteCode ?? code };
@@ -1410,6 +1466,10 @@ export function activate(context: vscode.ExtensionContext) {
         }
         if (res.status === 404) {
             vscode.window.showErrorMessage(`jamboree: that invite link doesn't work. No jam has the code "${code}".`);
+            return;
+        }
+        if (res.status === 429) {
+            vscode.window.showErrorMessage("jamboree: too many join attempts. Wait a few minutes and try again.");
             return;
         }
         if (!res.ok) {

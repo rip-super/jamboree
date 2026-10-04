@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="robots" content="noindex">
+    <title>Join a jam &middot; Jamboree</title>
+    <link rel="icon" href="icon.png" type="image/png">
+    <style>
+        :root {
+            --bg: #f6f5fb;
+            --card: #ffffff;
+            --text: #1d1b2e;
+            --muted: #6b6880;
+            --line: #e4e2ee;
+            --accent: #262262;
+            --accent-text: #ffffff;
+            --code-bg: #efedf7;
+        }
+
+        @media (prefers-color-scheme: dark) {
+            :root {
+                --bg: #12111c;
+                --card: #1c1a2b;
+                --text: #edebf7;
+                --muted: #a19eb8;
+                --line: #2e2b44;
+                --accent: #ffc94d;
+                --accent-text: #1a1740;
+                --code-bg: #262338;
+            }
+        }
+
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            min-height: 100vh;
+            display: grid;
+            place-items: center;
+            padding: 24px;
+            background: var(--bg);
+            color: var(--text);
+            font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+        }
+
+        main {
+            width: 100%;
+            max-width: 420px;
+            padding: 32px;
+            border: 1px solid var(--line);
+            border-radius: 16px;
+            background: var(--card);
+            text-align: center;
+        }
+
+        .logo {
+            width: 64px;
+            height: 64px;
+        }
+
+        h1 {
+            margin: 16px 0 4px;
+            font-size: 22px;
+        }
+
+        p {
+            margin: 0;
+            color: var(--muted);
+        }
+
+        .code {
+            display: inline-block;
+            margin: 16px 0 24px;
+            padding: 6px 12px;
+            border-radius: 8px;
+            background: var(--code-bg);
+            color: var(--text);
+            font: 600 18px/1.4 ui-monospace, Menlo, Consolas, monospace;
+            letter-spacing: 0.04em;
+            user-select: all;
+        }
+
+        .open {
+            display: block;
+            padding: 12px 16px;
+            border-radius: 10px;
+            background: var(--accent);
+            color: var(--accent-text);
+            font-weight: 600;
+            text-decoration: none;
+        }
+
+        .open:hover {
+            filter: brightness(1.1);
+        }
+
+        .open:focus-visible,
+        .alt a:focus-visible {
+            outline: 2px solid var(--muted);
+            outline-offset: 3px;
+        }
+
+        .hint {
+            margin-top: 12px;
+            font-size: 14px;
+        }
+
+        .alt {
+            margin-top: 24px;
+            padding-top: 16px;
+            border-top: 1px solid var(--line);
+            font-size: 14px;
+        }
+
+        .alt a {
+            color: var(--text);
+        }
+
+        [hidden] {
+            display: none !important;
+        }
+    </style>
+</head>
+
+<body>
+    <main>
+        <img class="logo" src="/logo.svg" alt="">
+
+        <div id="invite" hidden>
+            <h1>You're invited to a jam</h1>
+            <p>Opening VS Code with the Jamboree extension…</p>
+            <div class="code" id="code"></div>
+            <a class="open" id="open" href="#">Open in VS Code</a>
+            <p class="hint">Nothing happened? Click the button. If VS Code asks whether to open the link, say yes.</p>
+            <div class="alt">
+                <p>Using a different editor? <a id="insiders" href="#">VS Code Insiders</a> &middot; <a id="cursor" href="#">Cursor</a></p>
+                <p class="hint">Or paste the code above into the Jamboree sidebar.</p>
+            </div>
+        </div>
+
+        <div id="broken" hidden>
+            <h1>This invite link looks broken</h1>
+            <p>Ask whoever sent it for a fresh link, or for the invite code, which you can paste into the Jamboree sidebar.</p>
+        </div>
+    </main>
+
+    <script>
+        (function () {
+            var EXTENSION_ID = "rip-super.jamboree";
+
+            var match = location.pathname.match(/^\/join\/([^/]+)\/?$/);
+            var raw = match ? decodeURIComponent(match[1]) : new URLSearchParams(location.search).get("code") || "";
+            var code = raw.trim().toLowerCase();
+
+            if (!/^[a-z0-9-]{4,32}$/.test(code)) {
+                document.getElementById("broken").hidden = false;
+                return;
+            }
+
+            function link(scheme) {
+                return scheme + "://" + EXTENSION_ID + "/join?code=" + encodeURIComponent(code);
+            }
+
+            document.getElementById("code").textContent = code;
+            document.getElementById("open").href = link("vscode");
+            document.getElementById("insiders").href = link("vscode-insiders");
+            document.getElementById("cursor").href = link("cursor");
+            document.getElementById("invite").hidden = false;
+
+            location.href = link("vscode");
+        })();
+    </script>
+</body>
+
+</html>

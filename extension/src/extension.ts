@@ -8,7 +8,8 @@ import * as os from "node:os";
 import { minimatch } from "minimatch";
 import ignoreLib from "ignore";
 
-const DEFAULT_SERVER_URL = "http://localhost:6006";
+const DEFAULT_SERVER_URL = "https://jamboree-api.sahildash.dev";
+const JOIN_PAGE_URL = "https://jamboree.sahildash.dev/join";
 const COLORS = ["#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#d19a66"];
 const EMOJIS = [
     "🦊", "🐸", "🐙", "🦉", "🐢", "🐝", "🦄", "🐧", "🐳", "🦖", "🐼", "🦁", "🐱", "🐶", "🐨", "🦋",
@@ -29,6 +30,7 @@ const TOKEN_KEY = "jamboree.token";
 const BINDINGS_KEY = "jamboree.bindings";
 
 const SNAPSHOT_SIZE_LIMIT = 2 * 1024 * 1024;
+const HEARTBEAT_MS = 30_000;
 
 const IGNORE = ["node_modules", ".git", ".vscode", ".jamboree"];
 let gitignore = ignoreLib();
@@ -239,6 +241,16 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
 
     const ws = new WebSocket(wsUrl());
     let opened = false;
+    let answered = true;
+    const heartbeat = setInterval(() => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        if (!answered) {
+            ws.terminate();
+            return;
+        }
+        answered = false;
+        send({ type: "ping" });
+    }, HEARTBEAT_MS);
 
     async function loadJamConfig() {
         try {
@@ -591,6 +603,11 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     ws.addEventListener("message", (e) => {
         const msg = JSON.parse(e.data.toString());
 
+        if (msg.type === "pong") {
+            answered = true;
+            return;
+        }
+
         if (msg.type === "synced") {
             hooks.onConnection("connected");
             if (!reconciled) {
@@ -679,6 +696,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     function shutdown() {
         if (stopped) return;
         stopped = true;
+        clearInterval(heartbeat);
         for (const timer of saveTimers.values()) clearTimeout(timer);
         for (const d of disposables) d.dispose();
         disposables.length = 0;
@@ -1323,7 +1341,7 @@ export function activate(context: vscode.ExtensionContext) {
     }
 
     function inviteLink(code: string): string {
-        return `${vscode.env.uriScheme}://${context.extension.id}/join?code=${encodeURIComponent(code)}`;
+        return `${JOIN_PAGE_URL}/${encodeURIComponent(code)}`;
     }
 
     async function copyInviteLink() {
@@ -1557,8 +1575,6 @@ export function activate(context: vscode.ExtensionContext) {
 
         vscode.window.registerUriHandler({
             handleUri(uri: vscode.Uri) {
-                vscode.window.showInformationMessage(`jamboree: got link ${uri.toString()}`);
-
                 if (uri.path.replace(/\/+$/, "") !== "/join") {
                     vscode.window.showErrorMessage("jamboree: that link isn't a Jamboree invite");
                     return;

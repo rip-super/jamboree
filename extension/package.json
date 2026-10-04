@@ -126,7 +126,7 @@
             "properties": {
                 "jamboree.serverUrl": {
                     "type": "string",
-                    "default": "http://localhost:6006",
+                    "default": "https://jamboree-api.sahildash.dev",
                     "markdownDescription": "Address of the Jamboree server, ex: `https://jam.example.com`. Reload the window after changing it."
                 },
                 "jamboree.statusBar.alignment": {

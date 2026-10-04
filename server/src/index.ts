@@ -515,6 +515,11 @@ app.get("/ws", upgradeWebSocket(() => ({
     onMessage: (e, ws) => {
         const msg = JSON.parse(e.data.toString());
 
+        if (msg.type === "ping") {
+            ws.send(JSON.stringify({ type: "pong" }));
+            return;
+        }
+
         if (msg.type === "auth") {
             const user = userFromToken(msg.token);
             if (!user) {

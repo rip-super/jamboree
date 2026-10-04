@@ -1,20 +1,8 @@
 # jamboree
 
 
-how to run:
+test w/ local server:
+`pkill -f "tsx watch src/index.ts"; lsof -ti :6006 | xargs kill 2>/dev/null; rm -rf /tmp/jamA /tmp/jamB /tmp/jam-window-a /tmp/jam-window-b && mkdir -p /tmp/jamA /tmp/jamB /tmp/jam-window-a/User /tmp/jam-window-b/User && echo '{"jamboree.serverUrl":"http://localhost:6006"}' | tee /tmp/jam-window-a/User/settings.json > /tmp/jam-window-b/User/settings.json && printf 'hello from A\n' > /tmp/jamA/hello.txt && npm run compile -w extension && (npm run dev -w server &) && sleep 2 && code --extensionDevelopmentPath="$(pwd)/extension" --user-data-dir=/tmp/jam-window-a --new-window /tmp/jamA && code --extensionDevelopmentPath="$(pwd)/extension" --user-data-dir=/tmp/jam-window-b --new-window /tmp/jamB`
 
-u need to run both the server and extension at the same time
-at root js `npm install`
-them run `npm run dev -w server` to start the server
-and them compile the extension `npm run compile -w extension`
-then in vscode menu bar or wahtever it is on windows do run and the **RUN WITHOUT DEBUGGING** <-- very important
-and then run this for the second window: `code --extensionDevelopmentPath="$(pwd)/extension" --user-data-dir="/tmp/jamboree-window2" --new-window` or whatever temp direcotry u want
-and then js start typing!!1!11!
-
-*hopefully it works*
-
-alternative command
-
-```
-lsof -ti :6006 | xargs kill && rm -rf /tmp/jamA /tmp/jamB && mkdir -p /tmp/jamA /tmp/jamB && npm run compile -w extension && (npm run dev -w server &) && sleep 1 && code --extensionDevelopmentPath="$(pwd)/extension" --user-data-dir="/tmp/jam-window-a" --new-window /tmp/jamA && code --extensionDevelopmentPath="$(pwd)/extension" --user-data-dir="/tmp/jam-window-b" --new-window /tmp/jamB
-```
+test w/ remote server:
+`rm -rf /tmp/jamA /tmp/jamB /tmp/jam-window-a /tmp/jam-window-b && mkdir -p /tmp/jamA /tmp/jamB && printf 'hello from A\n' > /tmp/jamA/hello.txt && npm run compile -w extension && code --extensionDevelopmentPath="$(pwd)/extension" --user-data-dir=/tmp/jam-window-a --new-window /tmp/jamA && code --extensionDevelopmentPath="$(pwd)/extension" --user-data-dir=/tmp/jam-window-b --new-window /tmp/jamB`

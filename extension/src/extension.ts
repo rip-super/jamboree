@@ -216,6 +216,99 @@ function folderLabel(uri: vscode.Uri): string {
     return uri.path.split("/").filter(Boolean).pop() ?? uri.fsPath;
 }
 
+const PAUSED_SAVE_ACTIONS_KEY = "jamboree.pausedSaveActions";
+const SAVE_ACTIONS = ["formatOnSave", "codeActionsOnSave"] as const;
+
+interface PausedSetting { key: string; language: string | null; had: boolean; value: unknown }
+interface PausedSaveActions { createdFile: boolean; settings: PausedSetting[] }
+
+function saveActionIsOn(key: string, value: unknown): boolean {
+    if (key === "formatOnSave") return value === true;
+    if (Array.isArray(value)) return value.length > 0;
+    if (value && typeof value === "object") return Object.values(value).some((v) => v === true || v === "explicit" || v === "always");
+    return false;
+}
+
+function quietSaveAction(key: string, value: unknown): unknown {
+    if (key === "formatOnSave") return false;
+    if (Array.isArray(value)) return [];
+    return Object.fromEntries(Object.keys(value as object).map((action) => [action, "never"]));
+}
+
+function editorConfig(folder: vscode.WorkspaceFolder, language: string | null) {
+    return vscode.workspace.getConfiguration("editor", language ? { uri: folder.uri, languageId: language } : folder.uri);
+}
+
+async function pauseSaveActions(context: vscode.ExtensionContext, folder: vscode.WorkspaceFolder): Promise<boolean> {
+    const all = context.globalState.get<Record<string, PausedSaveActions>>(PAUSED_SAVE_ACTIONS_KEY, {});
+    const id = pathKey(folder.uri.fsPath);
+    if (all[id]) return false;
+
+    const createdFile = !await pathExists(vscode.Uri.joinPath(folder.uri, ".vscode", "settings.json"));
+    const settings: PausedSetting[] = [];
+    const writes: { key: string; language: string | null; value: unknown }[] = [];
+
+    for (const language of [null, ...await vscode.languages.getLanguages()]) {
+        const config = editorConfig(folder, language);
+        for (const key of SAVE_ACTIONS) {
+            const info = config.inspect(key);
+            if (!info) continue;
+            const hasLanguageValue = [info.defaultLanguageValue, info.globalLanguageValue, info.workspaceLanguageValue, info.workspaceFolderLanguageValue]
+                .some((v) => v !== undefined);
+            if (language !== null && !hasLanguageValue) continue;
+            const current = config.get(key);
+            if (!saveActionIsOn(key, current)) continue;
+            const original = language === null ? info.workspaceValue : info.workspaceLanguageValue;
+            settings.push({ key, language, had: original !== undefined, value: original });
+            writes.push({ key, language, value: quietSaveAction(key, current) });
+        }
+    }
+    if (writes.length === 0) return false;
+
+    await context.globalState.update(PAUSED_SAVE_ACTIONS_KEY, { ...all, [id]: { createdFile, settings } });
+    for (const w of writes) {
+        await editorConfig(folder, w.language).update(w.key, w.value, vscode.ConfigurationTarget.Workspace, w.language !== null);
+    }
+    return true;
+}
+
+async function resumeSaveActions(context: vscode.ExtensionContext, folder: vscode.WorkspaceFolder) {
+    const all = { ...context.globalState.get<Record<string, PausedSaveActions>>(PAUSED_SAVE_ACTIONS_KEY, {}) };
+    const id = pathKey(folder.uri.fsPath);
+    const paused = all[id];
+    if (!paused) return;
+
+    for (const s of paused.settings) {
+        try {
+            await editorConfig(folder, s.language).update(s.key, s.had ? s.value : undefined, vscode.ConfigurationTarget.Workspace, s.language !== null);
+        } catch { }
+    }
+    const languages = new Set(paused.settings.map((s) => s.language).filter((l): l is string => l !== null));
+    const root = vscode.workspace.getConfiguration(undefined, folder.uri);
+    for (const language of languages) {
+        const block = root.inspect(`[${language}]`)?.workspaceValue;
+        if (block && typeof block === "object" && Object.keys(block).length === 0) {
+            try { await root.update(`[${language}]`, undefined, vscode.ConfigurationTarget.Workspace); } catch { }
+        }
+    }
+    if (paused.createdFile) await removeEmptySettingsFile(folder);
+    delete all[id];
+    await context.globalState.update(PAUSED_SAVE_ACTIONS_KEY, all);
+}
+
+async function removeEmptySettingsFile(folder: vscode.WorkspaceFolder) {
+    const dir = vscode.Uri.joinPath(folder.uri, ".vscode");
+    const file = vscode.Uri.joinPath(dir, "settings.json");
+    try {
+        const parsed = JSON.parse(new TextDecoder().decode(await vscode.workspace.fs.readFile(file)));
+        const empty = Object.entries(parsed).every(([key, value]) =>
+            key.startsWith("[") && value !== null && typeof value === "object" && Object.keys(value).length === 0);
+        if (!empty) return;
+        await vscode.workspace.fs.delete(file);
+        if ((await vscode.workspace.fs.readDirectory(dir)).length === 0) await vscode.workspace.fs.delete(dir);
+    } catch { }
+}
+
 interface SyncHooks {
     onJamGone(reason: "deleted" | "not_member"): void,
     onOutdated(): void;
@@ -1207,6 +1300,12 @@ export function activate(context: vscode.ExtensionContext) {
         await setBinding(f.uri.fsPath, binding);
         changed();
 
+        try {
+            if (await pauseSaveActions(context, f)) {
+                vscode.window.showInformationMessage("jamboree: format on save is off while you're in this jam, so it can't rewrite what friends are typing. It comes back when you leave.");
+            }
+        } catch { }
+
         let me: Identity;
 
         try {
@@ -1225,6 +1324,7 @@ export function activate(context: vscode.ExtensionContext) {
                 current = null;
                 online = [];
                 void setBinding(f.uri.fsPath, null);
+                void resumeSaveActions(context, f);
                 changed();
                 void refreshJams();
                 vscode.window.showErrorMessage(reason === "deleted"
@@ -1429,6 +1529,7 @@ export function activate(context: vscode.ExtensionContext) {
         online = [];
         connectedAt = null;
         await setBinding(folder.uri.fsPath, null);
+        await resumeSaveActions(context, folder);
         changed();
         setTimeout(() => void refreshJams(), 400);
         vscode.window.showInformationMessage(`jamboree: left "${name}". Your files are still here, they just aren't syncing anymore.`);
@@ -1596,6 +1697,7 @@ export function activate(context: vscode.ExtensionContext) {
             online = [];
             connectedAt = null;
             await setBinding(folder.uri.fsPath, null);
+            await resumeSaveActions(context, folder);
         }
         try { await api("POST", "/auth/logout"); } catch { }
         await context.secrets.delete(tokenKey());
@@ -1728,6 +1830,7 @@ export function activate(context: vscode.ExtensionContext) {
     if (folder) {
         const saved = getBindings()[pathKey(folder.uri.fsPath)];
         if (saved) void begin(folder, saved);
+        else void resumeSaveActions(context, folder);
     }
 }
 

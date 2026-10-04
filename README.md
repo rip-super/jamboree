@@ -6,3 +6,14 @@ test w/ local server:
 
 test w/ remote server:
 `rm -rf /tmp/jamA /tmp/jamB /tmp/jam-window-a /tmp/jam-window-b && mkdir -p /tmp/jamA /tmp/jamB && printf 'hello from A\n' > /tmp/jamA/hello.txt && npm run compile -w extension && code --extensionDevelopmentPath="$(pwd)/extension" --user-data-dir=/tmp/jam-window-a --new-window /tmp/jamA && code --extensionDevelopmentPath="$(pwd)/extension" --user-data-dir=/tmp/jam-window-b --new-window /tmp/jamB`
+
+package + install: 
+```
+cd extension
+npx @vscode/vsce package --no-dependencies
+
+code --install-extension jamboree-0.0.1.vsix
+```
+
+publish:
+`vsce publish --no-dependencies`

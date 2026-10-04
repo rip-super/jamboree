@@ -4,6 +4,7 @@ import * as vscode from "vscode";
 import * as Y from "yjs";
 import WebSocket from "ws";
 import { createHash, randomBytes } from "node:crypto";
+import * as os from "node:os";
 import { minimatch } from "minimatch";
 import ignoreLib from "ignore";
 
@@ -35,6 +36,7 @@ let gitignore = ignoreLib();
 const CONFLICTS_DIR = ".jamboree/conflicts";
 const MISSING = "\u2205";
 const SYNC_BASE_KEY = "jamboree.syncBase";
+const PENDING_KEY = "jamboree.pendingAnnounce";
 
 function hashBytes(bytes: Uint8Array): string {
     return createHash("sha256").update(bytes).digest("hex");
@@ -150,6 +152,47 @@ function isIgnored(path: string): boolean {
     if (segments[segments.length - 1].startsWith(".env")) return true;
     if (gitignore.ignores(path)) return true;
     return jamConfig.local.some((pattern) => minimatch(path, pattern));
+}
+
+const WINDOWS_RESERVED_NAMES = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/;
+
+function slugify(name: string): string {
+    const slug = name.toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
+        .replace(/[^a-z0-9]+/g, "-").replace(/^-+/, "").slice(0, 60).replace(/-+$/, "");
+    return slug || "jam";
+}
+
+function pathKey(fsPath: string): string {
+    return process.platform === "win32" ? fsPath.toLowerCase() : fsPath;
+}
+
+async function pathExists(uri: vscode.Uri): Promise<boolean> {
+    try {
+        await vscode.workspace.fs.stat(uri);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+async function defaultJamFolder(jamName: string): Promise<vscode.Uri> {
+    const root = vscode.Uri.joinPath(vscode.Uri.file(os.homedir()), "jamboree");
+    const slug = slugify(jamName);
+    const reserved = process.platform === "win32" && WINDOWS_RESERVED_NAMES.test(slug);
+    for (let i = reserved ? 2 : 1; ; i++) {
+        const candidate = vscode.Uri.joinPath(root, i === 1 ? slug : `${slug}-${i}`);
+        if (!await pathExists(candidate)) return candidate;
+    }
+}
+
+function displayPath(uri: vscode.Uri): string {
+    if (process.platform === "win32") return uri.fsPath;
+    const home = os.homedir();
+    return uri.fsPath.startsWith(home) ? "~" + uri.fsPath.slice(home.length) : uri.fsPath;
+}
+
+function folderLabel(uri: vscode.Uri): string {
+    return uri.path.split("/").filter(Boolean).pop() ?? uri.fsPath;
 }
 
 interface SyncHooks {
@@ -785,7 +828,7 @@ interface SidebarState {
 }
 
 interface SidebarActions {
-    createJam(): Promise<void>;
+    createJam(where?: "here" | "other"): Promise<void>;
     joinJam(code: string): Promise<{ ok: boolean; error: string | null }>;
     leaveJam(): Promise<void>;
     copyInviteCode(): Promise<void>;
@@ -801,7 +844,7 @@ interface SidebarActions {
 
 type Incoming =
     | { type: "ready" }
-    | { type: "createJam" }
+    | { type: "createJam"; where?: "here" | "other" }
     | { type: "joinJam"; code: string }
     | { type: "leaveJam" }
     | { type: "copyInviteCode" }
@@ -865,7 +908,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
                 this.flushEditProfile();
                 void this.actions.refreshJams();
                 return;
-            case "createJam": return this.actions.createJam();
+            case "createJam": return this.actions.createJam(msg.where);
             case "joinJam": {
                 const result = await this.actions.joinJam(msg.code);
                 post({ type: "joinResult", ...result });
@@ -927,6 +970,7 @@ export function activate(context: vscode.ExtensionContext) {
     let connectedAt: number | null = null;
     let online: OnlineUser[] = [];
     let myJams: MyJam[] | null = null;
+    let pendingAnnounce: "joined" | "created" | null = null;
 
     function sidebarState(): SidebarState {
         return {
@@ -945,7 +989,7 @@ export function activate(context: vscode.ExtensionContext) {
     }
 
     const sidebar = new SidebarProvider(context.extensionUri, sidebarState, {
-        createJam: () => createJam(),
+        createJam: (where) => createJam(where),
         joinJam: (code) => joinByCode(code),
         leaveJam: () => leaveJam(),
         copyInviteCode: () => copyInviteCode(),
@@ -1013,8 +1057,8 @@ export function activate(context: vscode.ExtensionContext) {
 
     function setBinding(folderPath: string, binding: JamBinding | null) {
         const all = { ...getBindings() };
-        if (binding) all[folderPath] = binding;
-        else delete all[folderPath];
+        if (binding) all[pathKey(folderPath)] = binding;
+        else delete all[pathKey(folderPath)];
         return context.globalState.update(BINDINGS_KEY, all);
     }
 
@@ -1075,6 +1119,12 @@ export function activate(context: vscode.ExtensionContext) {
                 if (current !== binding) return;
                 connection = state;
                 if (state === "connected" && connectedAt === null) connectedAt = Date.now();
+                if (state === "connected" && pendingAnnounce) {
+                    const action = pendingAnnounce;
+                    pendingAnnounce = null;
+                    void vscode.commands.executeCommand("workbench.view.explorer");
+                    announce(binding, action);
+                }
                 if (state === "disconnected") {
                     online = [];
                     session = null;
@@ -1116,33 +1166,93 @@ export function activate(context: vscode.ExtensionContext) {
         } catch { }
     }
 
-    async function createJam() {
-        if (!folder) {
-            vscode.window.showErrorMessage("jamboree: open a folder first. that folder becomes the jam");
+    type FolderChoice = { uri: vscode.Uri; isNew: boolean };
+
+    async function chooseJamFolder(jamName: string, mode: "create" | "join", offerHere = true): Promise<FolderChoice | undefined> {
+        type Item = vscode.QuickPickItem & { choose: () => Promise<FolderChoice | undefined> };
+        const fresh = await defaultJamFolder(jamName);
+        const newItem: Item = {
+            label: `$(new-folder) ${displayPath(fresh)}`,
+            description: mode === "join" ? "new folder" : "new empty folder",
+            choose: async () => ({ uri: fresh, isNew: true }),
+        };
+        const here = folder && !current && offerHere ? folder : null;
+        const hereItem: Item | null = here ? {
+            label: "$(folder) This folder",
+            description: displayPath(here.uri),
+            choose: async () => ({ uri: here.uri, isNew: false }),
+        } : null;
+        const otherItem: Item = {
+            label: "$(folder-opened) Choose a different folder…",
+            choose: async () => {
+                const picked = await vscode.window.showOpenDialog({
+                    canSelectFiles: false,
+                    canSelectFolders: true,
+                    canSelectMany: false,
+                    openLabel: mode === "join" ? "Sync jam here" : "Share this folder",
+                    title: mode === "join" ? `Choose a folder for "${jamName}"` : `Choose a folder to share as "${jamName}"`,
+                });
+                return picked?.[0] ? { uri: picked[0], isNew: false } : undefined;
+            },
+        };
+        const items = (mode === "join" ? [newItem, hereItem, otherItem] : [hereItem, otherItem, newItem])
+            .filter((i): i is Item => i !== null);
+        const pick = await vscode.window.showQuickPick(items, {
+            title: mode === "join" ? `Where should "${jamName}" go?` : `Which folder should "${jamName}" share?`,
+        });
+        return pick?.choose();
+    }
+
+    function announce(binding: JamBinding, action: "joined" | "created") {
+        if (action === "created") {
+            vscode.window.showInformationMessage(`jamboree: created "${binding.name}". Invite code: ${binding.inviteCode}`, "Copy Code")
+                .then((pick) => { if (pick) vscode.env.clipboard.writeText(binding.inviteCode); });
+        } else {
+            vscode.window.showInformationMessage(`jamboree: joined "${binding.name}"`);
+        }
+    }
+
+    async function switchToJam(target: FolderChoice, binding: JamBinding, action: "joined" | "created") {
+        if (folder && pathKey(target.uri.fsPath) === pathKey(folder.uri.fsPath)) {
+            await begin(folder, binding);
+            void vscode.commands.executeCommand("workbench.view.explorer");
+            announce(binding, action);
             return;
         }
+        if (target.isNew) await vscode.workspace.fs.createDirectory(target.uri);
+        await setBinding(target.uri.fsPath, binding);
+        await context.globalState.update(PENDING_KEY, { folder: pathKey(target.uri.fsPath), action, at: Date.now() });
+        await vscode.commands.executeCommand("vscode.openFolder", target.uri, { forceNewWindow: false });
+    }
+
+    async function createJam(where?: "here" | "other") {
         if (current) {
             vscode.window.showErrorMessage(`jamboree: you're already in "${current.name}". Leave it first.`);
             return;
         }
-        const name = await vscode.window.showInputBox({ prompt: "Name your jam", value: folder.name });
+        const name = (await vscode.window.showInputBox({ prompt: "Name your jam", value: folder?.name ?? "", placeHolder: "my-jam" }))?.trim();
         if (!name) return;
 
-        const ok = await vscode.window.showWarningMessage(
-            `Everything in "${folder.name}" (except node_modules, .git and anything in .gitignore) will be shared with anyone who joins this jam.`,
-            { modal: true },
-            "Create Jam",
-        );
-        if (ok !== "Create Jam") return;
+        const target = where === "here" && folder
+            ? { uri: folder.uri, isNew: false }
+            : await chooseJamFolder(name, "create", where !== "other");
+        if (!target) return;
+
+        if (!target.isNew) {
+            const ok = await vscode.window.showWarningMessage(
+                `Everything in "${folderLabel(target.uri)}" (except node_modules, .git and anything in .gitignore) will be shared with anyone who joins this jam.`,
+                { modal: true },
+                "Create Jam",
+            );
+            if (ok !== "Create Jam") return;
+        }
 
         try {
             const res = await api("POST", "/jams", { name });
             if (!res.ok) throw new Error(`server said ${res.status}`);
             const jam = await res.json() as { jamId: string; name: string; inviteCode: string };
-            await begin(folder, { jamId: jam.jamId, name: jam.name, inviteCode: jam.inviteCode });
             void refreshJams();
-            vscode.window.showInformationMessage(`Jam "${jam.name}" created. Invite code: ${jam.inviteCode}`, "Copy Code")
-                .then((pick) => { if (pick) vscode.env.clipboard.writeText(jam.inviteCode); });
+            await switchToJam(target, { jamId: jam.jamId, name: jam.name, inviteCode: jam.inviteCode }, "created");
         } catch (err) {
             vscode.window.showErrorMessage(`jamboree: couldn't create the jam (${err})`);
         }
@@ -1150,7 +1260,6 @@ export function activate(context: vscode.ExtensionContext) {
 
     async function joinByCode(rawCode: string): Promise<{ ok: boolean; error: string | null }> {
         const code = rawCode.trim();
-        if (!folder) return { ok: false, error: "Open a folder first. The jam will sync into it." };
         if (current) return { ok: false, error: `You're already in "${current.name}". Leave it first.` };
 
         let res: Response;
@@ -1163,20 +1272,18 @@ export function activate(context: vscode.ExtensionContext) {
         if (!res.ok) return { ok: false, error: `The server refused (${res.status}).` };
         const jam = await res.json() as { jamId: string; name: string; inviteCode?: string };
         const binding: JamBinding = { jamId: jam.jamId, name: jam.name, inviteCode: jam.inviteCode ?? code };
+        void refreshJams();
 
-        const elsewhere = boundFolderFor(jam.jamId);
-        if (elsewhere && elsewhere !== folder.uri.fsPath && await folderExists(elsewhere)) {
-            void refreshJams();
-            const pick = await vscode.window.showInformationMessage(
-                `You already sync "${jam.name}" into ${elsewhere}.`, "Open That Folder",
-            );
-            if (pick) await vscode.commands.executeCommand("vscode.openFolder", vscode.Uri.file(elsewhere), { forceNewWindow: true });
-            return { ok: false, error: null };
+        const bound = boundFolderFor(jam.jamId);
+        if (bound && await folderExists(bound)) {
+            await switchToJam({ uri: vscode.Uri.file(bound), isNew: false }, binding, "joined");
+            return { ok: true, error: null };
         }
 
-        if (!await confirmFolderShare(folder.uri, folder.name, jam.name)) return { ok: false, error: null };
-        await begin(folder, binding);
-        void refreshJams();
+        const target = await chooseJamFolder(jam.name, "join");
+        if (!target) return { ok: false, error: null };
+        if (!target.isNew && !await confirmFolderShare(target.uri, folderLabel(target.uri), jam.name)) return { ok: false, error: null };
+        await switchToJam(target, binding, "joined");
         return { ok: true, error: null };
     }
 
@@ -1220,47 +1327,16 @@ export function activate(context: vscode.ExtensionContext) {
         const binding: JamBinding = { jamId: jam.jamId, name: jam.name, inviteCode: jam.inviteCode };
 
         const bound = boundFolderFor(jamId);
-        if (bound) {
-            if (await folderExists(bound)) {
-                await vscode.commands.executeCommand("vscode.openFolder", vscode.Uri.file(bound), { forceNewWindow: !!folder });
-                return;
-            }
-            await setBinding(bound, null);
-        }
-
-        let target: vscode.Uri | undefined;
-        if (folder && !current) {
-            const pick = await vscode.window.showQuickPick(
-                [
-                    { label: `$(folder) Sync into "${folder.name}"`, here: true },
-                    { label: "$(folder-opened) Choose another folder…", here: false },
-                ],
-                { title: `Open "${jam.name}"` },
-            );
-            if (!pick) return;
-            if (pick.here) target = folder.uri;
-        }
-        if (!target) {
-            const picked = await vscode.window.showOpenDialog({
-                canSelectFiles: false,
-                canSelectFolders: true,
-                canSelectMany: false,
-                openLabel: "Sync jam here",
-                title: `Choose a folder for "${jam.name}"`,
-            });
-            target = picked?.[0];
-        }
-        if (!target) return;
-
-        const label = target.path.split("/").filter(Boolean).pop() ?? target.fsPath;
-        if (!await confirmFolderShare(target, label, jam.name)) return;
-
-        if (folder && target.fsPath === folder.uri.fsPath) {
-            await begin(folder, binding);
+        if (bound && await folderExists(bound)) {
+            await switchToJam({ uri: vscode.Uri.file(bound), isNew: false }, binding, "joined");
             return;
         }
-        await setBinding(target.fsPath, binding);
-        await vscode.commands.executeCommand("vscode.openFolder", target, { forceNewWindow: !!folder });
+        if (bound) await setBinding(bound, null);
+
+        const target = await chooseJamFolder(jam.name, "join");
+        if (!target) return;
+        if (!target.isNew && !await confirmFolderShare(target.uri, folderLabel(target.uri), jam.name)) return;
+        await switchToJam(target, binding, "joined");
     }
 
     async function saveProfile(profile: { name: string; color: string; avatar: string | null }): Promise<string | null> {
@@ -1385,13 +1461,9 @@ export function activate(context: vscode.ExtensionContext) {
         { dispose: () => clearInterval(pollJams) },
         vscode.window.registerWebviewViewProvider(SidebarProvider.viewId, sidebar),
 
-        vscode.commands.registerCommand("jamboree.createJam", createJam),
+        vscode.commands.registerCommand("jamboree.createJam", () => createJam()),
 
         vscode.commands.registerCommand("jamboree.joinJam", async () => {
-            if (!folder) {
-                vscode.window.showErrorMessage("jamboree: open a folder first. the jam will sync into it");
-                return;
-            }
             if (current) {
                 vscode.window.showErrorMessage(`jamboree: you're already in "${current.name}". Leave it first.`);
                 return;
@@ -1444,8 +1516,16 @@ export function activate(context: vscode.ExtensionContext) {
             .then((pick) => { if (pick) void reconnect(); });
     });
 
+    const pending = context.globalState.get<{ folder: string; action: "joined" | "created"; at: number }>(PENDING_KEY);
+    if (pending) {
+        const forThisWindow = !!folder && pending.folder === pathKey(folder.uri.fsPath);
+        const recent = Date.now() - pending.at <= 120_000;
+        if (forThisWindow && recent) pendingAnnounce = pending.action;
+        if (forThisWindow || !recent) void context.globalState.update(PENDING_KEY, undefined);
+    }
+
     if (folder) {
-        const saved = getBindings()[folder.uri.fsPath];
+        const saved = getBindings()[pathKey(folder.uri.fsPath)];
         if (saved) void begin(folder, saved);
     }
 }

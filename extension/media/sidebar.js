@@ -79,7 +79,7 @@
         const name = drafts["profile-name"] ?? (me.name === "Guest" ? "" : me.name);
         const emoji = drafts["profile-emoji"] ?? (me.avatar || state.emojis[0]);
         const color = drafts["profile-color"] ?? me.color;
-        const preview = { name: name || me.name, avatar: emoji, color };
+        const preview = { name: name.trim() || "Guest", avatar: emoji, color };
         const swatches = state.colors.map((/** @type {string} */ c, /** @type {number} */ i) => `
             <label class="swatch" data-person="${esc(c)}" title="${esc(c)}">
                 <input type="radio" id="profile-color-${i}" name="profile-color" value="${esc(c)}" ${c.toLowerCase() === color.toLowerCase() ? "checked" : ""} aria-label="Color ${i + 1}">
@@ -98,7 +98,7 @@
                 </div>
                 <label class="field">
                     <span class="label">Name</span>
-                    <input id="profile-name" class="input" type="text" maxlength="32" value="${esc(name)}" placeholder="What friends call you" autocomplete="off">
+                    <input id="profile-name" class="input" type="text" maxlength="32" value="${esc(name)}" placeholder="Guest" autocomplete="off">
                 </label>
                 <fieldset class="field">
                     <legend class="label">Emoji</legend>
@@ -175,20 +175,14 @@
     }
 
     function renderStart() {
-        let start;
-        if (!state.folderName) {
-            start = `
+        const code = drafts["join-code"] ?? "";
+        return `
             <section class="section">
                 <h2 class="heading">Start jamming</h2>
-                <p class="muted">Open a folder first. A new jam shares that folder; a jam you join syncs into it.</p>
-                <button class="btn btn-block" data-action="openFolder">Open folder</button>
-            </section>`;
-        } else {
-            const code = drafts["join-code"] ?? "";
-            start = `
-            <section class="section">
-                <h2 class="heading">Start jamming</h2>
-                <button class="btn btn-block" data-action="createJam">Create jam from “${esc(state.folderName)}”</button>
+                ${state.folderName
+                ? `<button class="btn btn-block" data-action="createJam" data-where="here">Create jam from “${esc(state.folderName)}”</button>
+                   <button class="btn-link small" data-action="createJam" data-where="other">or use a different folder…</button>`
+                : `<button class="btn btn-block" data-action="createJam">Create a jam</button>`}
             </section>
             <section class="section">
                 <form class="form" id="join-form" novalidate>
@@ -201,9 +195,7 @@
                     </label>
                     ${joinError ? `<p class="error" role="alert">${esc(joinError)}</p>` : ""}
                 </form>
-            </section>`;
-        }
-        return start + renderMyJams();
+            </section>` + renderMyJams();
     }
 
     function renderMyJams() {
@@ -303,6 +295,9 @@
             case "openJam":
                 vscode.postMessage({ type: "openJam", jamId: btn.dataset.jam });
                 return;
+            case "createJam":
+                vscode.postMessage({ type: "createJam", where: btn.dataset.where });
+                return;
             default:
                 vscode.postMessage({ type: action });
         }
@@ -322,10 +317,9 @@
 
         if (form.id === "profile-form") {
             const me = state.me;
-            const name = (drafts["profile-name"] ?? (me.name === "Guest" ? "" : me.name)).trim();
+            const name = (drafts["profile-name"] ?? (me.name === "Guest" ? "" : me.name)).trim() || "Guest";
             const emoji = drafts["profile-emoji"] ?? (me.avatar || state.emojis[0]);
             const color = drafts["profile-color"] ?? me.color;
-            if (!name) { profileError = "Enter a name."; render(); return; }
             profileSaving = true; profileError = ""; render();
             vscode.postMessage({ type: "saveProfile", name, color, avatar: emoji });
         }

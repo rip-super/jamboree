@@ -68,13 +68,20 @@ db.exec(`
 db.exec(`INSERT OR IGNORE INTO members (jam_id, user_id, role, joined_at) SELECT id, owner_id, 'owner', created_at FROM jams`);
 
 db.exec(`
-    CREATE TABLE IF NOT EXISTS docs (
+    CREATE TABLE IF NOT EXISTS trees (
+        jam_id TEXT PRIMARY KEY REFERENCES jams(id),
+        state BLOB NOT NULL,
+        updated_at INTEGER NOT NULL
+    )
+`);
+
+db.exec(`
+    CREATE TABLE IF NOT EXISTS live_docs (
         jam_id TEXT NOT NULL REFERENCES jams(id),
-        path TEXT NOT NULL,
-        kind TEXT NOT NULL,
+        file_id TEXT NOT NULL,
         state BLOB NOT NULL,
         updated_at INTEGER NOT NULL,
-        PRIMARY KEY (jam_id, path)
+        PRIMARY KEY (jam_id, file_id)
     )
 `);
 
@@ -88,12 +95,12 @@ db.exec(`
 `);
 
 db.exec(`
-    CREATE TABLE IF NOT EXISTS snapshot_pointers (
+    CREATE TABLE IF NOT EXISTS snapshots (
         jam_id TEXT NOT NULL,
-        path TEXT NOT NULL,
+        file_id TEXT NOT NULL,
         hash TEXT NOT NULL,
         updated_at INTEGER NOT NULL,
-        PRIMARY KEY (jam_id, path)
+        PRIMARY KEY (jam_id, file_id)
     )
 `);
 
@@ -109,6 +116,10 @@ db.exec(`
         ts INTEGER NOT NULL
     )
 `);
+
+if ((db.pragma("user_version", { simple: true }) as number) === 0) {
+    db.pragma("user_version = 1");
+}
 
 const COLORS = ["#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#d19a66"];
 const EMOJIS = [
@@ -347,13 +358,32 @@ function logEvent(jamId: string, docId: string, userId: string | null, kind: str
     insertLog.run(jamId, docId, userId, kind, clientMeta ? JSON.stringify(clientMeta) : null, payload, Date.now());
 }
 
-const upsertRow = db.prepare(
-    "INSERT INTO docs (jam_id, path, kind, state, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(jam_id, path) DO UPDATE SET kind=excluded.kind, state=excluded.state, updated_at=excluded.updated_at"
-);
-const deleteDocRow = db.prepare("DELETE FROM docs WHERE jam_id = ? AND path = ?");
+type FileKind = "live" | "snapshot";
+interface TreeEntry { id: string; kind: FileKind };
 
-function persistLive(jamId: string, path: string, doc: Y.Doc) {
-    upsertRow.run(jamId, path, "live", Buffer.from(Y.encodeStateAsUpdate(doc)), Date.now());
+const FILE_ID = /^[0-9a-f]{16}$/;
+
+function isTreeEntry(value: unknown): value is TreeEntry {
+    const entry = value as Partial<TreeEntry> | null;
+    return !!entry && typeof entry === "object" && typeof entry.id === "string" && FILE_ID.test(entry.id) && (entry.kind === "live" || entry.kind === "snapshot");
+}
+
+const upsertTree = db.prepare(
+    "INSERT INTO trees (jam_id, state, updated_at) VALUES (?, ?, ?) ON CONFLICT(jam_id) DO UPDATE SET state=excluded.state, updated_at=excluded.updated_at"
+);
+const getTree = db.prepare("SELECT state FROM trees WHERE jam_id = ?");
+
+function persistTree(jamId: string, tree: Y.Doc) {
+    upsertTree.run(jamId, Buffer.from(Y.encodeStateAsUpdate(tree)), Date.now());
+}
+
+const upsertLive = db.prepare(
+    "INSERT INTO live_docs (jam_id, file_id, state, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(jam_id, file_id) DO UPDATE SET state=excluded.state, updated_at=excluded.updated_at"
+);
+const deleteLive = db.prepare("DELETE FROM live_docs WHERE jam_id = ? AND file_id = ?");
+
+function persistLive(jamId: string, fileId: string, doc: Y.Doc) {
+    upsertLive.run(jamId, fileId, Buffer.from(Y.encodeStateAsUpdate(doc)), Date.now());
 }
 
 const insertOrBumpBlob = db.prepare(
@@ -362,40 +392,42 @@ const insertOrBumpBlob = db.prepare(
 const decrementBlob = db.prepare("UPDATE blobs SET ref_count = ref_count - 1 WHERE hash = ?");
 const deleteEmptyBlob = db.prepare("DELETE FROM blobs WHERE hash = ? AND ref_count <= 0");
 const upsertPointer = db.prepare(
-    "INSERT INTO snapshot_pointers (jam_id, path, hash, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(jam_id, path) DO UPDATE SET hash=excluded.hash, updated_at=excluded.updated_at"
+    "INSERT INTO snapshots (jam_id, file_id, hash, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(jam_id, file_id) DO UPDATE SET hash=excluded.hash, updated_at=excluded.updated_at"
 );
-const getPointer = db.prepare("SELECT hash FROM snapshot_pointers WHERE jam_id = ? AND path = ?");
-const deletePointer = db.prepare("DELETE FROM snapshot_pointers WHERE jam_id = ? AND path = ?");
+const getPointer = db.prepare("SELECT hash FROM snapshots WHERE jam_id = ? AND file_id = ?");
+const deletePointer = db.prepare("DELETE FROM snapshots WHERE jam_id = ? AND file_id = ?");
 
 function hashOf(data: Buffer): string {
     return createHash("sha256").update(data).digest("hex");
 }
 
-function storeSnapshot(jamId: string, path: string, content: Buffer) {
+function releaseBlob(hash: string) {
+    decrementBlob.run(hash);
+    deleteEmptyBlob.run(hash);
+}
+
+function storeSnapshot(jamId: string, fileId: string, content: Buffer) {
     const hash = hashOf(content);
-    const oldPointer = getPointer.get(jamId, path) as { hash: string } | undefined;
+    const oldPointer = getPointer.get(jamId, fileId) as { hash: string } | undefined;
     if (oldPointer?.hash === hash) return;
 
     insertOrBumpBlob.run(hash, content, content.length);
-    upsertPointer.run(jamId, path, hash, Date.now());
-
-    if (oldPointer) {
-        decrementBlob.run(oldPointer.hash);
-        deleteEmptyBlob.run(oldPointer.hash);
-    }
+    upsertPointer.run(jamId, fileId, hash, Date.now());
+    if (oldPointer) releaseBlob(oldPointer.hash);
 }
 
-function removeSnapshot(jamId: string, path: string) {
-    const pointer = getPointer.get(jamId, path) as { hash: string } | undefined;
+function removeSnapshot(jamId: string, fileId: string) {
+    const pointer = getPointer.get(jamId, fileId) as { hash: string } | undefined;
     if (!pointer) return;
-    deletePointer.run(jamId, path);
-    decrementBlob.run(pointer.hash);
-    deleteEmptyBlob.run(pointer.hash);
+    deletePointer.run(jamId, fileId);
+    releaseBlob(pointer.hash);
 }
 
 type Peer = { send(d: any): void };
 
 interface JamRoom {
+    tree: Y.Doc,
+    files: Map<string, TreeEntry & { path: string }>;
     docs: Map<string, Y.Doc>;
     snapshots: Map<string, Buffer>;
     peers: Set<Peer>;
@@ -403,33 +435,108 @@ interface JamRoom {
 
 const rooms = new Map<string, JamRoom>();
 
+function treePaths(room: JamRoom): Y.Map<unknown> {
+    return room.tree.getMap<unknown>("paths");
+}
+
+function indexTree(room: JamRoom) {
+    room.files = new Map();
+    for (const [path, entry] of treePaths(room).entries()) {
+        if (isTreeEntry(entry) && !room.files.has(entry.id)) room.files.set(entry.id, { ...entry, path });
+    }
+}
+
+function sanitizeTree(room: JamRoom) {
+    const paths = treePaths(room);
+    const owners = new Set<string>();
+    const drop: string[] = [];
+    for (const path of [...paths.keys()].sort()) {
+        const entry = paths.get(path);
+        if (!isSafePath(path) || isAlwaysLocal(path) || !isTreeEntry(entry) || owners.has(entry.id)) drop.push(path);
+        else owners.add(entry.id);
+    }
+    if (drop.length) room.tree.transact(() => { for (const path of drop) paths.delete(path); }, "server");
+}
+
+function purgeFile(jamId: string, room: JamRoom, fileId: string) {
+    room.docs.get(fileId)?.destroy();
+    room.docs.delete(fileId);
+    room.snapshots.delete(fileId);
+    deleteLive.run(jamId, fileId);
+    removeSnapshot(jamId, fileId);
+}
+
+function watchTree(jamId: string, room: JamRoom) {
+    const paths = treePaths(room);
+    paths.observe((event, trans) => {
+        const before = room.files;
+        indexTree(room);
+        const userId = connectionUser.get(trans.origin as object)?.id ?? null;
+
+        const removed = new Map<string, string>();
+        for (const [path, change] of event.changes.keys) {
+            if (change.action !== "add" && isTreeEntry(change.oldValue)) removed.set(change.oldValue.id, path);
+            const entry = paths.get(path);
+            if (change.action === "delete" || !isTreeEntry(entry)) continue;
+            const from = removed.get(entry.id) ?? before.get(entry.id)?.path;
+            if (from !== undefined && from !== path) logEvent(jamId, entry.id, userId, "rename", null, { from, to: path });
+            else if (!before.has(entry.id)) logEvent(jamId, entry.id, userId, "create", null, { path, kind: entry.kind });
+        }
+        for (const [fileId, path] of removed) {
+            if (room.files.has(fileId)) continue;
+            logEvent(jamId, fileId, userId, "delete", null, { path });
+            purgeFile(jamId, room, fileId);
+        }
+    });
+
+    room.tree.on("update", (update: Uint8Array, origin: unknown) => {
+        persistTree(jamId, room.tree);
+        logEvent(jamId, "tree", connectionUser.get(origin as object)?.id ?? null, "tree", Buffer.from(update));
+        const msg = JSON.stringify({ type: "tree", update: Buffer.from(update).toString("base64") });
+        for (const p of room.peers) if (p !== origin) p.send(msg);
+    });
+}
+
 function loadRoom(jamId: string): JamRoom {
     let room = rooms.get(jamId);
     if (room) return room;
 
-    room = { docs: new Map(), snapshots: new Map(), peers: new Set() };
-    for (const row of db.prepare("SELECT path, state FROM docs WHERE jam_id = ? AND kind = 'live'").all(jamId) as { path: string; state: Buffer }[]) {
-        if (!isSafePath(row.path) || isAlwaysLocal(row.path)) continue;
+    room = { tree: new Y.Doc(), files: new Map(), docs: new Map(), snapshots: new Map(), peers: new Set() };
+    const saved = getTree.get(jamId) as { state: Buffer } | undefined;
+    if (saved) Y.applyUpdate(room.tree, saved.state);
+    indexTree(room);
+
+    for (const row of db.prepare("SELECT file_id, state FROM live_docs WHERE jam_id = ?").all(jamId) as { file_id: string; state: Buffer }[]) {
+        if (room.files.get(row.file_id)?.kind !== "live") {
+            deleteLive.run(jamId, row.file_id);
+            continue;
+        }
         const doc = new Y.Doc();
         Y.applyUpdate(doc, row.state);
-        room.docs.set(row.path, doc);
+        room.docs.set(row.file_id, doc);
     }
     for (const row of db.prepare(
-        "SELECT sp.path as path, b.data as data FROM snapshot_pointers sp JOIN blobs b ON b.hash = sp.hash WHERE sp.jam_id = ?"
-    ).all(jamId) as { path: string; data: Buffer }[]) {
-        if (!isSafePath(row.path) || isAlwaysLocal(row.path)) continue;
-        room.snapshots.set(row.path, row.data);
+        "SELECT s.file_id as file_id, b.data as data FROM snapshots s JOIN blobs b ON b.hash = s.hash WHERE s.jam_id = ?"
+    ).all(jamId) as { file_id: string; data: Buffer }[]) {
+        if (room.files.get(row.file_id)?.kind !== "snapshot") {
+            removeSnapshot(jamId, row.file_id);
+            continue;
+        }
+        room.snapshots.set(row.file_id, row.data);
     }
+
+    watchTree(jamId, room);
+    sanitizeTree(room);
     rooms.set(jamId, room);
-    console.log(`room ${jamId} loaded: ${room.docs.size} live file(s), ${room.snapshots.size} snapshot(s)`);
+    console.log(`room ${jamId} loaded: ${room.files.size} file(s), ${room.docs.size} live doc(s), ${room.snapshots.size} snapshot(s)`);
     return room;
 }
 
-function getDocInRoom(room: JamRoom, path: string): Y.Doc {
-    let doc = room.docs.get(path);
+function getDocInRoom(room: JamRoom, fileId: string): Y.Doc {
+    let doc = room.docs.get(fileId);
     if (!doc) {
         doc = new Y.Doc();
-        room.docs.set(path, doc);
+        room.docs.set(fileId, doc);
     }
     return doc;
 }
@@ -458,7 +565,7 @@ function dropRoomIfEmpty(jamId: string) {
     }
 }
 
-const MIN_PROTOCOL = 1;
+const MIN_PROTOCOL = 2;
 const ALWAYS_LOCAL = new Set(["node_modules", ".git", ".vscode", ".jamboree"]);
 
 function comparableSegment(segment: string): string {
@@ -713,18 +820,18 @@ app.get("/jams/:id/stats", (c) => {
     if (!user) return c.json({ error: "invalid token" }, 401);
     const jamId = c.req.param("id");
     if (!membershipOf.get(jamId, user.id)) return c.json({ error: "no such jam" }, 404);
-    const live = (db.prepare("SELECT COALESCE(SUM(LENGTH(state)),0) as b FROM docs WHERE jam_id=? AND kind='live'").get(jamId) as { b: number }).b;
+    const live = (db.prepare("SELECT COALESCE(SUM(LENGTH(state)),0) as b FROM live_docs WHERE jam_id=?").get(jamId) as { b: number }).b;
     const snap = (db.prepare(
-        "SELECT COALESCE(SUM(b.stored_bytes),0) as b FROM snapshot_pointers sp JOIN blobs b ON b.hash = sp.hash WHERE sp.jam_id=?"
+        "SELECT COALESCE(SUM(b.stored_bytes),0) as b FROM snapshots s JOIN blobs b ON b.hash = s.hash WHERE s.jam_id=?"
     ).get(jamId) as { b: number }).b;
     const log = (db.prepare("SELECT COALESCE(SUM(LENGTH(payload)),0) as b FROM edit_log WHERE jam_id=?").get(jamId) as { b: number }).b;
-    const liveFiles = (db.prepare("SELECT COUNT(*) as n FROM docs WHERE jam_id=? AND kind='live'").get(jamId) as { n: number }).n;
-    const snapshotFiles = (db.prepare("SELECT COUNT(*) as n FROM snapshot_pointers WHERE jam_id=?").get(jamId) as { n: number }).n;
+    const liveFiles = (db.prepare("SELECT COUNT(*) as n FROM live_docs WHERE jam_id=?").get(jamId) as { n: number }).n;
+    const snapshotFiles = (db.prepare("SELECT COUNT(*) as n FROM snapshots WHERE jam_id=?").get(jamId) as { n: number }).n;
     return c.json({ liveFiles, snapshotFiles, liveBytes: live, snapshotBytes: snap, editLogBytes: log, totalBytes: live + snap + log });
 });
 
 const connectionJam = new Map<object, string>();
-const PATH_MESSAGES = new Set(["request_state", "create", "update", "delete", "snapshot"]);
+const FILE_MESSAGES = new Set(["request_state", "update", "snapshot"]);
 
 function sendError(ws: WSContext, code: string, message: string) {
     ws.send(JSON.stringify({ type: "error", code, message }));
@@ -771,12 +878,13 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
         room.peers.add(ws);
         connectionJam.set(ws, jam.id);
 
-        for (const [path, doc] of room.docs) {
+        ws.send(JSON.stringify({ type: "tree", update: Buffer.from(Y.encodeStateAsUpdate(room.tree)).toString("base64") }));
+        for (const [id, doc] of room.docs) {
             const state = Y.encodeStateAsUpdate(doc);
-            ws.send(JSON.stringify({ type: "update", path, update: Buffer.from(state).toString("base64") }));
+            ws.send(JSON.stringify({ type: "update", id, update: Buffer.from(state).toString("base64") }));
         }
-        for (const [path, content] of room.snapshots) {
-            ws.send(JSON.stringify({ type: "snapshot", path, content: content.toString("base64") }));
+        for (const [id, content] of room.snapshots) {
+            ws.send(JSON.stringify({ type: "snapshot", id, content: content.toString("base64") }));
         }
         ws.send(JSON.stringify({ type: "synced" }));
         broadcastPresence(room);
@@ -788,60 +896,56 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
     const room = rooms.get(jamId);
     if (!room) return;
 
-    if (PATH_MESSAGES.has(msg.type) && (!isSafePath(msg.path) || isAlwaysLocal(msg.path))) {
-        sendError(ws, "bad_path", `the jam doesn't sync ${JSON.stringify(String(msg.path).slice(0, 200))}`);
+    if (msg.type === "tree") {
+        if (typeof msg.update !== "string") {
+            sendError(ws, "bad_message", "tree messages need an update");
+            return;
+        }
+        Y.applyUpdate(room.tree, new Uint8Array(Buffer.from(msg.update, "base64")), ws);
+        sanitizeTree(room);
         return;
     }
 
+    if (FILE_MESSAGES.has(msg.type) && (typeof msg.id !== "string" || !FILE_ID.test(msg.id))) {
+        sendError(ws, "bad_file", `${JSON.stringify(String(msg.id).slice(0, 40))} isn't a file id`);
+        return;
+    }
+
+    const file = room.files.get(msg.id);
+
     if (msg.type === "request_state") {
-        const doc = room.docs.get(msg.path);
+        const doc = room.docs.get(msg.id);
         if (doc) {
             const state = Y.encodeStateAsUpdate(doc);
             if (state.length > 2) {
-                ws.send(JSON.stringify({ type: "update", path: msg.path, update: Buffer.from(state).toString("base64") }));
+                ws.send(JSON.stringify({ type: "update", id: msg.id, update: Buffer.from(state).toString("base64") }));
             }
         }
         return;
     }
 
-    if (msg.type === "create") {
-        const doc = getDocInRoom(room, msg.path);
-        persistLive(jamId, msg.path, doc);
-        logEvent(jamId, msg.path, me.id, "create", null);
-        console.log(`[${jamId}] created ${msg.path}`);
-        for (const p of room.peers) if (p !== ws) p.send(raw);
-    }
-
     if (msg.type === "update") {
+        if (file?.kind !== "live") return;
         const update = new Uint8Array(Buffer.from(msg.update, "base64"));
-        const doc = getDocInRoom(room, msg.path);
+        const doc = getDocInRoom(room, msg.id);
         Y.applyUpdate(doc, update);
-        persistLive(jamId, msg.path, doc);
+        persistLive(jamId, msg.id, doc);
         const { from, to } = Y.parseUpdateMeta(update);
-        logEvent(jamId, msg.path, me.id, "update", Buffer.from(update), {
+        logEvent(jamId, msg.id, me.id, "update", Buffer.from(update), {
             from: Object.fromEntries(from),
             to: Object.fromEntries(to),
         });
-        console.log(`[${jamId}] update on ${msg.path} from clients:`, [...from.keys()]);
-        for (const p of room.peers) if (p !== ws) p.send(raw);
-    }
-
-    if (msg.type === "delete") {
-        room.docs.delete(msg.path);
-        room.snapshots.delete(msg.path);
-        deleteDocRow.run(jamId, msg.path);
-        removeSnapshot(jamId, msg.path);
-        logEvent(jamId, msg.path, me.id, "delete", null);
-        console.log(`[${jamId}] deleted ${msg.path}`);
+        console.log(`[${jamId}] update on ${file.path} from clients:`, [...from.keys()]);
         for (const p of room.peers) if (p !== ws) p.send(raw);
     }
 
     if (msg.type === "snapshot") {
+        if (file?.kind !== "snapshot") return;
         const content = Buffer.from(msg.content, "base64");
-        storeSnapshot(jamId, msg.path, content);
-        room.snapshots.set(msg.path, content);
-        logEvent(jamId, msg.path, me.id, "snapshot", content);
-        console.log(`[${jamId}] snapshot ${msg.path}, ${msg.content.length} b64 chars`);
+        storeSnapshot(jamId, msg.id, content);
+        room.snapshots.set(msg.id, content);
+        logEvent(jamId, msg.id, me.id, "snapshot", content);
+        console.log(`[${jamId}] snapshot ${file.path}, ${msg.content.length} b64 chars`);
         for (const p of room.peers) if (p !== ws) p.send(raw);
     }
 }

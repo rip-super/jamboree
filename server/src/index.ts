@@ -117,6 +117,21 @@ db.exec(`
     )
 `);
 
+const columns = new Set((db.prepare("PRAGMA table_info(edit_log)").all() as { name: string }[]).map((col) => col.name));
+if (!columns.has("client_id")) db.exec("ALTER TABLE edit_log ADD COLUMN client_id INTEGER");
+if (!columns.has("source")) db.exec("ALTER TABLE edit_log ADD COLUMN source TEXT");
+if (!columns.has("path")) db.exec("ALTER TABLE edit_log ADD COLUMN path TEXT");
+
+db.exec(`
+    CREATE TABLE IF NOT EXISTS clients (
+        jam_id TEXT NOT NULL REFERENCES jams(id),
+        client_id INTEGER NOT NULL,
+        user_id TEXT NOT NULL REFERENCES users(id),
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (jam_id, client_id)
+    )
+`);
+
 if ((db.pragma("user_version", { simple: true }) as number) === 0) {
     db.pragma("user_version = 1");
 }
@@ -326,6 +341,10 @@ const mergeUsers = db.transaction((fromId: string, intoId: string) => {
     db.prepare("UPDATE jams SET owner_id = ? WHERE owner_id = ?").run(intoId, fromId);
     db.prepare("UPDATE edit_log SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
     db.prepare("UPDATE sessions SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
+    db.prepare("UPDATE clients SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
+    for (const room of rooms.values()) {
+        for (const [clientId, userId] of room.clients) if (userId === fromId) room.clients.set(clientId, intoId);
+    }
     const fromPicture = pictureOf(fromId);
     db.prepare("DELETE FROM users WHERE id = ?").run(fromId);
     dropPictureIfUnused(fromPicture);
@@ -350,12 +369,40 @@ const listMyJams = db.prepare(`
     ORDER BY last_active DESC
 `);
 
+type EditSource = "typed" | "paste" | "tool";
+const EDIT_SOURCES = new Set<string>(["typed", "paste", "tool"]);
+interface LogExtra { meta?: unknown; clientId?: number | null, source?: EditSource | null; path?: string | null };
 const insertLog = db.prepare(
-    "INSERT INTO edit_log (jam_id, doc_id, user_id, kind, client_meta, payload, ts) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    "INSERT INTO edit_log (jam_id, doc_id, user_id, kind, client_meta, payload, ts, client_id, source, path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 );
+type LogRow = [string, string, string | null, string, string | null, Buffer | null, number, number | null, string | null, string | null];
+const logQueue: LogRow[] = [];
+const writeLog = db.transaction((rows: LogRow[]) => {
+    for (const row of rows) insertLog.run(...row);
+});
 
-function logEvent(jamId: string, docId: string, userId: string | null, kind: string, payload: Buffer | null, clientMeta?: unknown) {
-    insertLog.run(jamId, docId, userId, kind, clientMeta ? JSON.stringify(clientMeta) : null, payload, Date.now());
+function logEvent(jamId: string, docId: string, userId: string | null, kind: string, payload: Buffer | null, extra: LogExtra = {}) {
+    logQueue.push([
+        jamId, docId, userId, kind, extra.meta ? JSON.stringify(extra.meta) : null, payload, Date.now(),
+        extra.clientId ?? null, extra.source ?? null, extra.path ?? null,
+    ]);
+}
+
+function flushLog() {
+    if (logQueue.length > 0) writeLog(logQueue.splice(0));
+}
+
+setInterval(flushLog, 1000).unref();
+for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.on(signal, () => {
+        flushLog();
+        process.exit();
+    });
+}
+
+function onlyClient(update: Uint8Array): number | null {
+    const { from } = Y.parseUpdateMeta(update);
+    return from.size === 1 ? [...from.keys()][0] : null;
 }
 
 type FileKind = "live" | "snapshot";
@@ -427,6 +474,7 @@ type Peer = { send(d: any): void };
 
 interface JamRoom {
     tree: Y.Doc,
+    clients: Map<number, string>,
     files: Map<string, TreeEntry & { path: string }>;
     docs: Map<string, Y.Doc>;
     snapshots: Map<string, Buffer>;
@@ -479,19 +527,19 @@ function watchTree(jamId: string, room: JamRoom) {
             const entry = paths.get(path);
             if (change.action === "delete" || !isTreeEntry(entry)) continue;
             const from = removed.get(entry.id) ?? before.get(entry.id)?.path;
-            if (from !== undefined && from !== path) logEvent(jamId, entry.id, userId, "rename", null, { from, to: path });
-            else if (!before.has(entry.id)) logEvent(jamId, entry.id, userId, "create", null, { path, kind: entry.kind });
+            if (from !== undefined && from !== path) logEvent(jamId, entry.id, userId, "rename", null, { meta: { from, to: path }, path });
+            else if (!before.has(entry.id)) logEvent(jamId, entry.id, userId, "create", null, { meta: { path, kind: entry.kind }, path });
         }
         for (const [fileId, path] of removed) {
             if (room.files.has(fileId)) continue;
-            logEvent(jamId, fileId, userId, "delete", null, { path });
+            logEvent(jamId, fileId, userId, "delete", null, { meta: { path }, path });
             purgeFile(jamId, room, fileId);
         }
     });
 
     room.tree.on("update", (update: Uint8Array, origin: unknown) => {
         persistTree(jamId, room.tree);
-        logEvent(jamId, "tree", connectionUser.get(origin as object)?.id ?? null, "tree", Buffer.from(update));
+        logEvent(jamId, "tree", connectionUser.get(origin as object)?.id ?? null, "tree", Buffer.from(update), { clientId: onlyClient(update) });
         const msg = JSON.stringify({ type: "tree", update: Buffer.from(update).toString("base64") });
         for (const p of room.peers) if (p !== origin) p.send(msg);
     });
@@ -501,7 +549,8 @@ function loadRoom(jamId: string): JamRoom {
     let room = rooms.get(jamId);
     if (room) return room;
 
-    room = { tree: new Y.Doc(), files: new Map(), docs: new Map(), snapshots: new Map(), peers: new Set() };
+    room = { tree: new Y.Doc(), clients: new Map(), files: new Map(), docs: new Map(), snapshots: new Map(), peers: new Set() };
+    for (const row of clientsOf.all(jamId) as { client_id: number; user_id: string }[]) room.clients.set(row.client_id, row.user_id);
     const saved = getTree.get(jamId) as { state: Buffer } | undefined;
     if (saved) Y.applyUpdate(room.tree, saved.state);
     indexTree(room);
@@ -530,6 +579,28 @@ function loadRoom(jamId: string): JamRoom {
     rooms.set(jamId, room);
     console.log(`room ${jamId} loaded: ${room.files.size} file(s), ${room.docs.size} live doc(s), ${room.snapshots.size} snapshot(s)`);
     return room;
+}
+
+const clientsOf = db.prepare("SELECT client_id, user_id FROM clients WHERE jam_id = ?");
+const insertClient = db.prepare("INSERT INTO clients (jam_id, client_id, user_id, created_at) VALUES (?, ?, ?, ?)");
+
+function allocateClientId(jamId: string, room: JamRoom, userId: string): number {
+    const used = new Set<number>([...room.clients.keys(), room.tree.clientID]);
+    for (const doc of [room.tree, ...room.docs.values()]) {
+        for (const clientId of Y.decodeStateVector(Y.encodeStateVector(doc)).keys()) used.add(clientId);
+    }
+    let clientId = 0;
+    while (clientId === 0 || used.has(clientId)) clientId = randomBytes(4).readUint32BE();
+    insertClient.run(jamId, clientId, userId, Date.now());
+    room.clients.set(clientId, userId);
+    return clientId;
+}
+
+function authoredBy(room: JamRoom, userId: string, update: Uint8Array): boolean {
+    for (const clientId of Y.parseUpdateMeta(update).from.keys()) {
+        if (room.clients.get(clientId) !== userId) return false;
+    }
+    return true;
 }
 
 function getDocInRoom(room: JamRoom, fileId: string): Y.Doc {
@@ -565,7 +636,7 @@ function dropRoomIfEmpty(jamId: string) {
     }
 }
 
-const MIN_PROTOCOL = 2;
+const MIN_PROTOCOL = 3;
 const ALWAYS_LOCAL = new Set(["node_modules", ".git", ".vscode", ".jamboree"]);
 
 function comparableSegment(segment: string): string {
@@ -878,6 +949,7 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
         room.peers.add(ws);
         connectionJam.set(ws, jam.id);
 
+        ws.send(JSON.stringify({ type: "session", clientId: allocateClientId(jam.id, room, me.id) }));
         ws.send(JSON.stringify({ type: "tree", update: Buffer.from(Y.encodeStateAsUpdate(room.tree)).toString("base64") }));
         for (const [id, doc] of room.docs) {
             const state = Y.encodeStateAsUpdate(doc);
@@ -901,7 +973,12 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
             sendError(ws, "bad_message", "tree messages need an update");
             return;
         }
-        Y.applyUpdate(room.tree, new Uint8Array(Buffer.from(msg.update, "base64")), ws);
+        const update = new Uint8Array(Buffer.from(msg.update, "base64"));
+        if (!authoredBy(room, me.id, update)) {
+            sendError(ws, "bad_client", "that tree edit isn't from your session");
+            return;
+        }
+        Y.applyUpdate(room.tree, update, ws);
         sanitizeTree(room);
         return;
     }
@@ -927,13 +1004,19 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
     if (msg.type === "update") {
         if (file?.kind !== "live") return;
         const update = new Uint8Array(Buffer.from(msg.update, "base64"));
+        if (!authoredBy(room, me.id, update)) {
+            sendError(ws, "bad_client", "that edit isn't from your session");
+            return;
+        }
         const doc = getDocInRoom(room, msg.id);
         Y.applyUpdate(doc, update);
         persistLive(jamId, msg.id, doc);
         const { from, to } = Y.parseUpdateMeta(update);
         logEvent(jamId, msg.id, me.id, "update", Buffer.from(update), {
-            from: Object.fromEntries(from),
-            to: Object.fromEntries(to),
+            meta: { from: Object.fromEntries(from), to: Object.fromEntries(to) },
+            clientId: from.size === 1 ? [...from.keys()][0] : null,
+            source: EDIT_SOURCES.has(msg.source) ? msg.source : "tool",
+            path: file.path,
         });
         console.log(`[${jamId}] update on ${file.path} from clients:`, [...from.keys()]);
         for (const p of room.peers) if (p !== ws) p.send(raw);
@@ -944,7 +1027,7 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
         const content = Buffer.from(msg.content, "base64");
         storeSnapshot(jamId, msg.id, content);
         room.snapshots.set(msg.id, content);
-        logEvent(jamId, msg.id, me.id, "snapshot", content);
+        logEvent(jamId, msg.id, me.id, "snapshot", content, { source: "tool", path: file.path });
         console.log(`[${jamId}] snapshot ${file.path}, ${msg.content.length} b64 chars`);
         for (const p of room.peers) if (p !== ws) p.send(raw);
     }

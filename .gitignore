@@ -5,3 +5,4 @@ out/
 .env*
 server/jamboree.db
 .DS_STORE
+builds/

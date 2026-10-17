@@ -32,7 +32,7 @@ const BINDINGS_KEY = "jamboree.bindings";
 const SNAPSHOT_SIZE_LIMIT = 2 * 1024 * 1024;
 const HEARTBEAT_MS = 30_000;
 
-const PROTOCOL_VERSION = 2;
+const PROTOCOL_VERSION = 3;
 
 const IGNORE = ["node_modules", ".git", ".vscode", ".jamboree"];
 const EXCLUDE = `**/{${IGNORE.join(",")}}/**`;
@@ -77,6 +77,19 @@ function newFileId(): string {
 function isTreeEntry(value: unknown): value is TreeEntry {
     const entry = value as Partial<TreeEntry> | null;
     return !!entry && typeof entry === "object" && typeof entry.id === "string" && FILE_ID.test(entry.id) && (entry.kind === "live" || entry.kind === "snapshot");
+}
+
+const PASTE_CHARS = 25;
+type EditSource = "typed" | "paste" | "tool";
+
+function isEditSource(value: unknown): value is EditSource {
+    return value === "typed" || value === "paste" || value === "tool";
+}
+
+function editSource(e: vscode.TextDocumentChangeEvent): EditSource {
+    if (vscode.window.activeTextEditor?.document !== e.document) return "tool";
+    const pasted = e.contentChanges.some((change) => change.text.length > PASTE_CHARS || change.text.split("\n").length > 2);
+    return pasted ? "paste" : "typed";
 }
 
 function getBaseline(context: vscode.ExtensionContext, jamId: string): Record<string, BaselineEntry> {
@@ -352,6 +365,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     const decoder = new TextDecoder();
     let stopped = false;
     let reconciled = false;
+    let clientId: number | null = null;
 
     const catchup = new Map<string, { bytes: Uint8Array; rawUpdate?: Uint8Array }>();
 
@@ -567,12 +581,13 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         let ydoc = docs.get(id);
         if (!ydoc) {
             ydoc = new Y.Doc();
+            if (clientId !== null) ydoc.clientID = clientId;
             docs.set(id, ydoc);
             const ytext = ydoc.getText("content");
 
             ydoc.on("update", (update: Uint8Array, origin: unknown) => {
                 if (origin === "remote") return;
-                send({ type: "update", id, update: Buffer.from(update).toString("base64") });
+                send({ type: "update", id, update: Buffer.from(update).toString("base64"), source: isEditSource(origin) ? origin : "tool" });
             });
 
             ytext.observe((_, txn) => {
@@ -583,7 +598,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 if (!txn.local && !suppressDiskWrite.has(id)) applyToEditor(path, text);
             });
 
-            if (seedContent) ydoc.transact(() => ytext.insert(0, seedContent), "local");
+            if (seedContent) ydoc.transact(() => ytext.insert(0, seedContent), "tool");
             if (!skipRequestState) send({ type: "request_state", id });
         }
         return { ydoc, ytext: ydoc.getText("content") };
@@ -844,7 +859,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 ydoc.transact(() => {
                     ytext.delete(0, ytext.length);
                     if (bytes.length > 0) ytext.insert(0, decoder.decode(bytes));
-                }, "local");
+                }, "tool");
             }
             liveBaseline[path] = { id, hash: hashBytes(bytes) };
         }
@@ -939,7 +954,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             const text = decoder.decode(bytes);
             const { ydoc, ytext } = getDoc(entry.id);
             if (ytext.toString() !== text) {
-                ydoc.transact(() => { ytext.delete(0, ytext.length); ytext.insert(0, text); }, "local");
+                ydoc.transact(() => { ytext.delete(0, ytext.length); ytext.insert(0, text); }, "tool");
             }
         });
 
@@ -988,7 +1003,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                         if (change.rangeLength > 0) ytext.delete(change.rangeOffset, change.rangeLength);
                         if (change.text) ytext.insert(change.rangeOffset, change.text);
                     }
-                }, "local");
+                }, editSource(e));
                 scheduleSave(path);
             }),
         );
@@ -1012,6 +1027,14 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             if (!reconciled) {
                 reconciled = true;
                 queueDiskWork(async () => { await reconcile(); await startWatching(); });
+            }
+            return;
+        }
+
+        if (msg.type === "session") {
+            if (typeof msg.clientId === "number") {
+                clientId = msg.clientId;
+                tree.clientID = msg.clientId;
             }
             return;
         }

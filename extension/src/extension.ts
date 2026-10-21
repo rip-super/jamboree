@@ -92,6 +92,58 @@ function editSource(e: vscode.TextDocumentChangeEvent): EditSource {
     return pasted ? "paste" : "typed";
 }
 
+function myClientIds(context: vscode.ExtensionContext, jamId: string): Set<number> {
+    return new Set(context.globalState.get<Record<string, number[]>>("jamboree.myClients", {})[jamId] ?? []);
+}
+
+function remeberClientId(context: vscode.ExtensionContext, jamId: string, clientId: number) {
+    const all = context.globalState.get<Record<string, number[]>>("jamboree.myClients", {});
+    const ids = [...(all[jamId] ?? []).filter((id) => id !== clientId), clientId].slice(-100);
+    return context.globalState.update("jamboree.myClients", { ...all, [jamId]: ids });
+}
+
+type DeleteRanges = Map<number, { clock: number; len: number }[]>;
+
+function coveredBy(ranges: { clock: number; len: number }[] | undefined, clock: number, len: number): boolean {
+    if (!ranges) return false;
+    let at = clock;
+    for (const r of [...ranges].sort((a, b) => a.clock - b.clock)) {
+        if (r.clock > at) break;
+        at = Math.max(at, r.clock + r.len);
+        if (at >= clock + len) return true;
+    }
+    return false;
+}
+
+function missingFromServer(doc: Y.Doc, serverSv: Uint8Array, serverDs: DeleteRanges, mine: Set<number>): Uint8Array | null {
+    const target = Y.decodeStateVector(serverSv);
+    for (const [client, clock] of Y.decodeStateVector(Y.encodeStateVector(doc))) {
+        if (!mine.has(client)) target.set(client, clock);
+    }
+    const update = Y.encodeStateAsUpdate(doc, Y.encodeStateVector(target));
+    if (Y.parseUpdateMeta(update).from.size > 0) return update;
+    for (const [client, ranges] of Y.decodeUpdate(update).ds.clients) {
+        for (const { clock, len } of ranges) {
+            if (!coveredBy(serverDs.get(client), clock, len)) return update;
+        }
+    }
+    return null;
+}
+
+function replaceText(ytext: Y.Text, text: string) {
+    const current = ytext.toString();
+    if (current === text) return;
+    const max = Math.min(current.length, text.length);
+    let start = 0;
+    while (start < max && current.charCodeAt(start) === text.charCodeAt(start)) start++;
+    if (start > 0 && start < max && /[\uD800-\uDBFF]/.test(current[start - 1])) start--;
+    let end = 0;
+    while (end < max - start && current.charCodeAt(current.length - 1 - end) === text.charCodeAt(text.length - 1 - end)) end++;
+    if (end > 0 && /[\uDC00-\uDFFF]/.test(text[text.length - end])) end--;
+    if (current.length - start - end > 0) ytext.delete(start, current.length - start - end);
+    if (text.length - start - end > 0) ytext.insert(start, text.slice(start, text.length - end));
+}
+
 function getBaseline(context: vscode.ExtensionContext, jamId: string): Record<string, BaselineEntry> {
     const all = context.globalState.get<Record<string, Record<string, BaselineEntry | string>>>(SYNC_BASE_KEY, {});
     return Object.fromEntries(Object.entries(all[jamId] ?? {}).map(([path, entry]) => [path, typeof entry === "string" ? { id: null, hash: entry } : entry]));
@@ -367,7 +419,46 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     let reconciled = false;
     let clientId: number | null = null;
 
-    const catchup = new Map<string, { bytes: Uint8Array; rawUpdate?: Uint8Array }>();
+    const catchup = new Map<string, { bytes: Uint8Array; rawUpdate?: Uint8Array; serverSv?: Uint8Array }>();
+
+    const cacheDir = vscode.Uri.joinPath(context.globalStorageUri, "docs", jam.jamId);
+    const cache = new Map<string, Uint8Array>();
+    const cachedAtStart = new Set<string>();
+    const cacheTimers = new Map<string, NodeJS.Timeout>();
+    const cacheReady = loadCache();
+
+    async function loadCache() {
+        let entries: [string, vscode.FileType][] = [];
+        try { entries = await vscode.workspace.fs.readDirectory(cacheDir); } catch { };
+        for (const [name, type] of entries) {
+            const id = name.replace(/\.yjs$/, "");
+            if (type !== vscode.FileType.File || name !== `${id}.yjs` || !FILE_ID.test(id)) continue;
+            try {
+                const bytes = await vscode.workspace.fs.readFile(vscode.Uri.joinPath(cacheDir, name));
+                Y.encodeStateVectorFromUpdate(bytes);
+                cache.set(id, bytes);
+                cachedAtStart.add(id);
+            } catch { }
+        }
+    }
+
+    function writeCache(id: string) {
+        clearTimeout(cacheTimers.get(id));
+        cacheTimers.delete(id);
+        const doc = docs.get(id);
+        if (doc) void vscode.workspace.fs.writeFile(vscode.Uri.joinPath(cacheDir, `${id}.yjs`), Y.encodeStateAsUpdate(doc)).then(undefined, () => { });
+    }
+
+    function saveToCache(id: string) {
+        if (!cacheTimers.has(id)) cacheTimers.set(id, setTimeout(() => writeCache(id), 1000));
+    }
+
+    function dropFromCache(id: string) {
+        clearTimeout(cacheTimers.get(id));
+        cacheTimers.delete(id);
+        cache.delete(id);
+        void vscode.workspace.fs.delete(vscode.Uri.joinPath(cacheDir, `${id}.yjs`)).then(undefined, () => { });
+    }
 
     let diskWork: Promise<void> = Promise.resolve();
     function queueDiskWork(work: () => Promise<void>) {
@@ -553,6 +644,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     }
 
     function forget(id: string) {
+        dropFromCache(id);
         docs.get(id)?.destroy();
         docs.delete(id);
         lastSnapshotHash.delete(id);
@@ -584,8 +676,14 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             if (clientId !== null) ydoc.clientID = clientId;
             docs.set(id, ydoc);
             const ytext = ydoc.getText("content");
+            const cached = cache.get(id);
+            if (cached) {
+                cache.delete(id);
+                try { Y.applyUpdate(ydoc, cached, "cache"); } catch { }
+            }
 
             ydoc.on("update", (update: Uint8Array, origin: unknown) => {
+                saveToCache(id);
                 if (origin === "remote") return;
                 send({ type: "update", id, update: Buffer.from(update).toString("base64"), source: isEditSource(origin) ? origin : "tool" });
             });
@@ -773,6 +871,14 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         } catch { }
     }
 
+    function cachedOnly(id: string): { bytes: Uint8Array, rawUpdate?: Uint8Array; serverSv: Uint8Array } | undefined {
+        const cached = cache.get(id);
+        if (!cached) return undefined;
+        const scratch = new Y.Doc();
+        Y.applyUpdate(scratch, cached);
+        return { bytes: encoder.encode(scratch.getText("content").toString()), serverSv: Y.encodeStateVector(new Map()) };
+    }
+
     async function reconcile() {
         await Promise.all([loadJamConfig(), loadGitignore()]);
         if (stopped) return;
@@ -785,14 +891,14 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             try { localBytes.set(path, await vscode.workspace.fs.readFile(uri)); } catch { }
         }
 
-        type Remote = { entry: TreeEntry; bytes: Uint8Array; rawUpdate?: Uint8Array };
+        type Remote = { entry: TreeEntry; bytes: Uint8Array; rawUpdate?: Uint8Array; serverSv?: Uint8Array };
         const remotes = new Map<string, Remote>();
         const pending = new Set<string>();
         for (const [path, entry] of paths.entries()) {
             if (!isTreeEntry(entry)) continue;
-            const got = catchup.get(entry.id);
+            const got = catchup.get(entry.id) ?? (entry.kind === "live" ? cachedOnly(entry.id) : undefined);
             if (entry.kind === "snapshot" && !got) pending.add(path);
-            else remotes.set(path, { entry, bytes: got?.bytes ?? new Uint8Array(), rawUpdate: got?.rawUpdate });
+            else remotes.set(path, { entry, bytes: got?.bytes ?? new Uint8Array(), rawUpdate: got?.rawUpdate, serverSv: got?.serverSv });
         }
 
         for (const [path, base] of Object.entries(liveBaseline)) {
@@ -818,12 +924,11 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             if (kind === "snapshot") {
                 lastSnapshotHash.set(id, hashBytes(remote.bytes));
                 writeBinaryToDisk(path, remote.bytes);
-            } else if (remote.rawUpdate) {
-                const { ytext } = applyKnownUpdate(id, remote.rawUpdate);
-                if (ytext.length === 0) writeToDisk(path, "");
             } else {
-                getDoc(id, undefined, true);
-                writeToDisk(path, "");
+                suppressDiskWrite.add(id);
+                const { ytext } = remote.rawUpdate ? applyKnownUpdate(id, remote.rawUpdate) : getDoc(id, undefined, true);
+                suppressDiskWrite.delete(id);
+                applyToEditor(path, ytext.toString());
             }
             liveBaseline[path] = { id, hash: hashBytes(remote.bytes) };
         }
@@ -856,10 +961,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 suppressDiskWrite.add(id);
                 if (remote.rawUpdate) Y.applyUpdate(ydoc, remote.rawUpdate, "remote");
                 suppressDiskWrite.delete(id);
-                ydoc.transact(() => {
-                    ytext.delete(0, ytext.length);
-                    if (bytes.length > 0) ytext.insert(0, decoder.decode(bytes));
-                }, "tool");
+                ydoc.transact(() => replaceText(ytext, decoder.decode(bytes)), "tool");
             }
             liveBaseline[path] = { id, hash: hashBytes(bytes) };
         }
@@ -901,6 +1003,23 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             await saveConflictCopy(path, local!);
             acceptRemote(path, remote!);
         }
+
+        const mine = myClientIds(context, jam.jamId);
+        mine.delete(tree.clientID);
+        for (const { entry, serverSv, rawUpdate } of remotes.values()) {
+            if (entry.kind !== "live" || !serverSv || !cachedAtStart.has(entry.id)) continue;
+            const cached = docs.has(entry.id) ? undefined : cache.get(entry.id);
+            const doc = docs.get(entry.id) ?? (cached ? new Y.Doc() : undefined);
+            if (!doc) continue;
+            if (cached) Y.applyUpdate(doc, cached);
+            const serverDs: DeleteRanges = rawUpdate ? Y.decodeUpdate(rawUpdate).ds.clients : new Map();
+            const lost = missingFromServer(doc, serverSv, serverDs, mine);
+            if (cached) doc.destroy();
+            if (lost) send({ type: "update", id: entry.id, update: Buffer.from(lost).toString("base64"), source: "tool" });
+        }
+
+        for (const id of cachedAtStart) if (!pathOfId.has(id)) dropFromCache(id);
+        cache.clear();
 
         catchup.clear();
         await flushBaselineNow();
@@ -954,7 +1073,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             const text = decoder.decode(bytes);
             const { ydoc, ytext } = getDoc(entry.id);
             if (ytext.toString() !== text) {
-                ydoc.transact(() => { ytext.delete(0, ytext.length); ytext.insert(0, text); }, "tool");
+                ydoc.transact(() => replaceText(ytext, text), "tool");
             }
         });
 
@@ -1035,6 +1154,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             if (typeof msg.clientId === "number") {
                 clientId = msg.clientId;
                 tree.clientID = msg.clientId;
+                void remeberClientId(context, jam.jamId, msg.clientId);
             }
             return;
         }
@@ -1065,8 +1185,11 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         if (!reconciled && msg.type === "update") {
             const rawUpdate = new Uint8Array(Buffer.from(msg.update, "base64"));
             const scratch = new Y.Doc();
+            const cached = cache.get(msg.id);
+            if (cached) Y.applyUpdate(scratch, cached);
             Y.applyUpdate(scratch, rawUpdate);
-            catchup.set(msg.id, { bytes: encoder.encode(scratch.getText("content").toString()), rawUpdate });
+            const serverSv = typeof msg.sv === "string" ? new Uint8Array(Buffer.from(msg.sv, "base64")) : undefined;
+            catchup.set(msg.id, { bytes: encoder.encode(scratch.getText("content").toString()), rawUpdate, serverSv });
             return;
         }
         if (!reconciled && msg.type === "snapshot") {
@@ -1090,10 +1213,13 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         }
     });
 
-    ws.addEventListener("open", () => {
+    ws.addEventListener("open", async () => {
         opened = true;
+        await cacheReady;
+        const have: Record<string, string> = {};
+        for (const [id, bytes] of cache) have[id] = Buffer.from(Y.encodeStateVectorFromUpdate(bytes)).toString("base64");
         send({ type: "auth", token });
-        send({ type: "join_jam", jamId: jam.jamId, protocol: PROTOCOL_VERSION });
+        send({ type: "join_jam", jamId: jam.jamId, protocol: PROTOCOL_VERSION, have });
     });
 
     ws.addEventListener("error", () => { });
@@ -1116,6 +1242,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         clearInterval(heartbeat);
         for (const timer of saveTimers.values()) clearTimeout(timer);
         for (const timer of renaming.values()) clearTimeout(timer);
+        for (const id of [...cacheTimers.keys()]) writeCache(id);
         for (const d of disposables) d.dispose();
         disposables.length = 0;
         flushBaselineNow();

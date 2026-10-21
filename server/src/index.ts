@@ -65,6 +65,16 @@ db.exec(`
     )
 `);
 
+const addedLiveSeq = !(db.prepare("PRAGMA table_info(live_docs)").all() as { name: string }[]).some((col) => col.name === "seq");
+if (addedLiveSeq) db.exec("ALTER TABLE live_docs ADD COLUMN seq INTEGER NOT NULL DEFAULT 0");
+
+const syncLiveSeq = db.prepare(
+    "UPDATE live_docs SET seq = COALESCE((SELECT MAX(seq) FROM edit_log e WHERE e.jam_id = live_docs.jam_id AND e.doc_id = live_docs.file_id), 0) WHERE jam_id = ?"
+);
+if (addedLiveSeq) {
+    for (const { jam_id } of db.prepare("SELECT DISTINCT jam_id FROM live_docs").all() as { jam_id: string }[]) syncLiveSeq.run(jam_id);
+}
+
 db.exec(`INSERT OR IGNORE INTO members (jam_id, user_id, role, joined_at) SELECT id, owner_id, 'owner', created_at FROM jams`);
 
 db.exec(`
@@ -80,6 +90,7 @@ db.exec(`
         jam_id TEXT NOT NULL REFERENCES jams(id),
         file_id TEXT NOT NULL,
         state BLOB NOT NULL,
+        seq INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (jam_id, file_id)
     )
@@ -131,6 +142,19 @@ db.exec(`
         PRIMARY KEY (jam_id, client_id)
     )
 `);
+
+db.exec(`
+    CREATE TABLE IF NOT EXISTS  checkpoints (
+        jam_id TEXT NOT NULL REFERENCES jams(id),
+        file_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        state BLOB NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (jam_id, file_id, seq)
+    )    
+`);
+
+db.exec("CREATE INDEX IF NOT EXISTS edit_log_by_doc ON edit_log (jam_id, doc_id, seq)");
 
 if ((db.pragma("user_version", { simple: true }) as number) === 0) {
     db.pragma("user_version = 1");
@@ -371,21 +395,26 @@ const listMyJams = db.prepare(`
 
 type EditSource = "typed" | "paste" | "tool";
 const EDIT_SOURCES = new Set<string>(["typed", "paste", "tool"]);
-interface LogExtra { meta?: unknown; clientId?: number | null, source?: EditSource | null; path?: string | null };
+interface LogExtra { meta?: unknown; clientId?: number | null, source?: EditSource | null; path?: string | null; onSeq?: (seq: number) => void };
 const insertLog = db.prepare(
     "INSERT INTO edit_log (jam_id, doc_id, user_id, kind, client_meta, payload, ts, client_id, source, path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 );
-type LogRow = [string, string, string | null, string, string | null, Buffer | null, number, number | null, string | null, string | null];
-const logQueue: LogRow[] = [];
-const writeLog = db.transaction((rows: LogRow[]) => {
-    for (const row of rows) insertLog.run(...row);
+type LogValues = [string, string, string | null, string, string | null, Buffer | null, number, number | null, string | null, string | null];
+const logQueue: { values: LogValues; onSeq?: (seq: number) => void }[] = [];
+const writeLog = db.transaction((rows: typeof logQueue) => {
+    for (const row of rows) {
+        const seq = Number(insertLog.run(...row.values).lastInsertRowid);
+        row.onSeq?.(seq);
+    }
 });
 
 function logEvent(jamId: string, docId: string, userId: string | null, kind: string, payload: Buffer | null, extra: LogExtra = {}) {
-    logQueue.push([
-        jamId, docId, userId, kind, extra.meta ? JSON.stringify(extra.meta) : null, payload, Date.now(),
-        extra.clientId ?? null, extra.source ?? null, extra.path ?? null,
-    ]);
+    logQueue.push({
+        values: [jamId, docId, userId, kind, extra.meta ? JSON.stringify(extra.meta) : null, payload, Date.now(),
+            extra.clientId ?? null, extra.source ?? null, extra.path ?? null,
+        ],
+        onSeq: extra.onSeq,
+    });
 }
 
 function flushLog() {
@@ -395,7 +424,7 @@ function flushLog() {
 setInterval(flushLog, 1000).unref();
 for (const signal of ["SIGINT", "SIGTERM"]) {
     process.on(signal, () => {
-        flushLog();
+        saveAll();
         process.exit();
     });
 }
@@ -425,12 +454,19 @@ function persistTree(jamId: string, tree: Y.Doc) {
 }
 
 const upsertLive = db.prepare(
-    "INSERT INTO live_docs (jam_id, file_id, state, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(jam_id, file_id) DO UPDATE SET state=excluded.state, updated_at=excluded.updated_at"
+    "INSERT INTO live_docs (jam_id, file_id, state, seq, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(jam_id, file_id) DO UPDATE SET state=excluded.state, seq=excluded.seq, updated_at=excluded.updated_at"
 );
 const deleteLive = db.prepare("DELETE FROM live_docs WHERE jam_id = ? AND file_id = ?");
 
-function persistLive(jamId: string, fileId: string, doc: Y.Doc) {
-    upsertLive.run(jamId, fileId, Buffer.from(Y.encodeStateAsUpdate(doc)), Date.now());
+const EMPTY_UPDATE = new Uint8Array([0, 0]);
+interface LiveFile { state: Uint8Array; pending: Uint8Array[]; seq: number; dirty: boolean; sinceCheckpoint: number };
+
+function currentState(file: LiveFile): Uint8Array {
+    if (file.pending.length > 0) {
+        file.state = Y.mergeUpdates([file.state, ...file.pending]);
+        file.pending = [];
+    }
+    return file.state;
 }
 
 const insertOrBumpBlob = db.prepare(
@@ -476,7 +512,7 @@ interface JamRoom {
     tree: Y.Doc,
     clients: Map<number, string>,
     files: Map<string, TreeEntry & { path: string }>;
-    docs: Map<string, Y.Doc>;
+    live: Map<string, LiveFile>;
     snapshots: Map<string, Buffer>;
     peers: Set<Peer>;
 }
@@ -507,8 +543,7 @@ function sanitizeTree(room: JamRoom) {
 }
 
 function purgeFile(jamId: string, room: JamRoom, fileId: string) {
-    room.docs.get(fileId)?.destroy();
-    room.docs.delete(fileId);
+    room.live.delete(fileId);
     room.snapshots.delete(fileId);
     deleteLive.run(jamId, fileId);
     removeSnapshot(jamId, fileId);
@@ -549,20 +584,30 @@ function loadRoom(jamId: string): JamRoom {
     let room = rooms.get(jamId);
     if (room) return room;
 
-    room = { tree: new Y.Doc(), clients: new Map(), files: new Map(), docs: new Map(), snapshots: new Map(), peers: new Set() };
+    room = { tree: new Y.Doc(), clients: new Map(), files: new Map(), live: new Map(), snapshots: new Map(), peers: new Set() };
     for (const row of clientsOf.all(jamId) as { client_id: number; user_id: string }[]) room.clients.set(row.client_id, row.user_id);
     const saved = getTree.get(jamId) as { state: Buffer } | undefined;
     if (saved) Y.applyUpdate(room.tree, saved.state);
     indexTree(room);
 
-    for (const row of db.prepare("SELECT file_id, state FROM live_docs WHERE jam_id = ?").all(jamId) as { file_id: string; state: Buffer }[]) {
+    for (const row of db.prepare("SELECT file_id, state, seq FROM live_docs WHERE jam_id = ?").all(jamId) as { file_id: string; state: Buffer, seq: number }[]) {
         if (room.files.get(row.file_id)?.kind !== "live") {
             deleteLive.run(jamId, row.file_id);
             continue;
         }
-        const doc = new Y.Doc();
-        Y.applyUpdate(doc, row.state);
-        room.docs.set(row.file_id, doc);
+        room.live.set(row.file_id, { state: new Uint8Array(row.state), pending: [], seq: row.seq, dirty: false, sinceCheckpoint: 0 });
+    }
+    for (const [fileId, entry] of room.files) {
+        if (entry.kind !== "live") continue;
+        const file = room.live.get(fileId) ?? { state: EMPTY_UPDATE, pending: [], seq: 0, dirty: false, sinceCheckpoint: 0 };
+        for (const row of updatesBetween.all(jamId, fileId, file.seq, Number.MAX_SAFE_INTEGER) as { seq: number; payload: Buffer }[]) {
+            file.pending.push(new Uint8Array(row.payload));
+            file.seq = row.seq;
+            file.dirty = true;
+        }
+        file.sinceCheckpoint = (updatesSinceCheckpoint.get(jamId, fileId, jamId, fileId) as { n: number }).n;
+        if (file.dirty) console.log(`room ${jamId}: recovered ${file.pending.length} unsaved update(s) for ${entry.path}`);
+        if (room.live.has(fileId) || file.dirty) room.live.set(fileId, file);
     }
     for (const row of db.prepare(
         "SELECT s.file_id as file_id, b.data as data FROM snapshots s JOIN blobs b ON b.hash = s.hash WHERE s.jam_id = ?"
@@ -577,7 +622,7 @@ function loadRoom(jamId: string): JamRoom {
     watchTree(jamId, room);
     sanitizeTree(room);
     rooms.set(jamId, room);
-    console.log(`room ${jamId} loaded: ${room.files.size} file(s), ${room.docs.size} live doc(s), ${room.snapshots.size} snapshot(s)`);
+    console.log(`room ${jamId} loaded: ${room.files.size} file(s), ${room.live.size} live doc(s), ${room.snapshots.size} snapshot(s)`);
     return room;
 }
 
@@ -586,8 +631,9 @@ const insertClient = db.prepare("INSERT INTO clients (jam_id, client_id, user_id
 
 function allocateClientId(jamId: string, room: JamRoom, userId: string): number {
     const used = new Set<number>([...room.clients.keys(), room.tree.clientID]);
-    for (const doc of [room.tree, ...room.docs.values()]) {
-        for (const clientId of Y.decodeStateVector(Y.encodeStateVector(doc)).keys()) used.add(clientId);
+    for (const clientId of Y.decodeStateVector(Y.encodeStateVector(room.tree)).keys()) used.add(clientId);
+    for (const file of room.live.values()) {
+        for (const clientId of Y.decodeStateVector(Y.encodeStateVectorFromUpdate(currentState(file))).keys()) used.add(clientId);
     }
     let clientId = 0;
     while (clientId === 0 || used.has(clientId)) clientId = randomBytes(4).readUint32BE();
@@ -603,14 +649,50 @@ function authoredBy(room: JamRoom, userId: string, update: Uint8Array): boolean 
     return true;
 }
 
-function getDocInRoom(room: JamRoom, fileId: string): Y.Doc {
-    let doc = room.docs.get(fileId);
-    if (!doc) {
-        doc = new Y.Doc();
-        room.docs.set(fileId, doc);
+function liveFile(room: JamRoom, fileId: string): LiveFile {
+    let file = room.live.get(fileId);
+    if (!file) {
+        file = { state: EMPTY_UPDATE, pending: [], seq: 0, dirty: false, sinceCheckpoint: 0 };
+        room.live.set(fileId, file);
     }
-    return doc;
+    return file;
 }
+
+function saveRoom(jamId: string, room: JamRoom) {
+    for (const [fileId, file] of room.live) {
+        if (!file.dirty) continue;
+        const state = Buffer.from(currentState(file));
+        upsertLive.run(jamId, fileId, state, file.seq, Date.now());
+        if (file.sinceCheckpoint >= 100) {
+            insertCheckpoint.run(jamId, fileId, file.seq, state, Date.now());
+            file.sinceCheckpoint = 0;
+        }
+        file.dirty = false;
+    }
+}
+
+function saveAll() {
+    flushLog();
+    db.transaction(() => {
+        for (const [jamId, room] of rooms) saveRoom(jamId, room);
+    })();
+}
+
+setInterval(saveAll, 5000).unref();
+
+function replay(jamId: string, fileId: string, seq: number): { seq: number; text: string } {
+    flushLog();
+    const checkpoint = latestCheckpoint.get(jamId, fileId, seq) as { seq: number; state: Buffer } | undefined;
+    const rows = updatesBetween.all(jamId, fileId, checkpoint?.seq ?? 0, seq) as { seq: number; payload: Buffer }[];
+    const doc = new Y.Doc();
+    Y.applyUpdate(doc, Y.mergeUpdates([checkpoint?.state ?? EMPTY_UPDATE, ...rows.map((r) => new Uint8Array(r.payload))]))
+    return { seq: rows.at(-1)?.seq ?? checkpoint?.seq ?? 0, text: doc.getText("content").toString() };
+}
+
+const updatesBetween = db.prepare("SELECT seq, payload FROM edit_log WHERE jam_id = ? AND doc_id = ? AND kind = 'update' AND seq > ? AND seq <= ? ORDER BY seq");
+const updatesSinceCheckpoint = db.prepare("SELECT COUNT(*) as n FROM edit_log WHERE jam_id = ? AND doc_id = ? AND kind = 'update' AND seq > COALESCE((SELECT MAX(seq) FROM checkpoints WHERE jam_id = ? AND file_id = ?), 0)");
+const insertCheckpoint = db.prepare("INSERT OR REPLACE INTO checkpoints (jam_id, file_id, seq, state, created_at) VALUES (?, ?, ?, ?, ?)");
+const latestCheckpoint = db.prepare("SELECT seq, state FROM checkpoints WHERE jam_id = ? AND file_id = ? AND seq <= ? ORDER BY seq DESC LIMIT 1");
 
 const connectionUser = new Map<object, User>();
 
@@ -631,6 +713,8 @@ function broadcastPresence(room: JamRoom) {
 function dropRoomIfEmpty(jamId: string) {
     const room = rooms.get(jamId);
     if (room && room.peers.size === 0) {
+        flushLog();
+        saveRoom(jamId, room);
         rooms.delete(jamId);
         console.log(`room ${jamId} emptied, dropped from memory`);
     }
@@ -896,10 +980,23 @@ app.get("/jams/:id/stats", (c) => {
         "SELECT COALESCE(SUM(b.stored_bytes),0) as b FROM snapshots s JOIN blobs b ON b.hash = s.hash WHERE s.jam_id=?"
     ).get(jamId) as { b: number }).b;
     const log = (db.prepare("SELECT COALESCE(SUM(LENGTH(payload)),0) as b FROM edit_log WHERE jam_id=?").get(jamId) as { b: number }).b;
+    const checkpointBytes = (db.prepare("SELECT COALESCE(SUM(LENGTH(state)),0) as b FROM checkpoints WHERE jam_id=?").get(jamId) as { b: number }).b;
     const liveFiles = (db.prepare("SELECT COUNT(*) as n FROM live_docs WHERE jam_id=?").get(jamId) as { n: number }).n;
     const snapshotFiles = (db.prepare("SELECT COUNT(*) as n FROM snapshots WHERE jam_id=?").get(jamId) as { n: number }).n;
-    return c.json({ liveFiles, snapshotFiles, liveBytes: live, snapshotBytes: snap, editLogBytes: log, totalBytes: live + snap + log });
+    return c.json({ liveFiles, snapshotFiles, liveBytes: live, snapshotBytes: snap, editLogBytes: log, checkpointBytes, totalBytes: live + snap + log + checkpointBytes });
 });
+
+app.get("/jams/:id/files/:fileId/replay", (c) => {
+    const user = userFromRequest(c);
+    if (!user) return c.json({ error: "invalid token" }, 401);
+    const jamId = c.req.param("id");
+    const fileId = c.req.param("fileId")
+    if (!membershipOf.get(jamId, user.id)) return c.json({ error: "no such jam" }, 404);
+    if (!FILE_ID.test(fileId)) return c.json({ error: "no such file" }, 404);
+    const seq = c.req.query("seq") === undefined ? Number.MAX_SAFE_INTEGER : Number(c.req.query("seq"));
+    if (!Number.isSafeInteger(seq) || seq < 0) return c.json({ error: "seq must be a whole number" }, 400);
+    return c.json({ fileId, ...replay(jamId, fileId, seq) });
+})
 
 const connectionJam = new Map<object, string>();
 const FILE_MESSAGES = new Set(["request_state", "update", "snapshot"]);
@@ -951,10 +1048,20 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
 
         ws.send(JSON.stringify({ type: "session", clientId: allocateClientId(jam.id, room, me.id) }));
         ws.send(JSON.stringify({ type: "tree", update: Buffer.from(Y.encodeStateAsUpdate(room.tree)).toString("base64") }));
-        for (const [id, doc] of room.docs) {
-            const state = Y.encodeStateAsUpdate(doc);
-            ws.send(JSON.stringify({ type: "update", id, update: Buffer.from(state).toString("base64") }));
+        const have: Record<string, string> = msg.have && typeof msg.have === "object" ? msg.have : {};
+        let sent = 0;
+        for (const [id, file] of room.live) {
+            const state = currentState(file);
+            let update = state;
+            const theirs = have[id];
+            if (typeof theirs === "string") {
+                try { update = Y.diffUpdate(state, new Uint8Array(Buffer.from(theirs, "base64"))); } catch { }
+            }
+            sent += update.length;
+            const sv = Buffer.from(Y.encodeStateVectorFromUpdate(state)).toString("base64");
+            ws.send(JSON.stringify({ type: "update", id, update: Buffer.from(update).toString("base64"), sv }));
         }
+        console.log(`room ${jam.id}: sent ${room.live.size} live doc(s) to ${me.name}, ${sent} bytes`);
         for (const [id, content] of room.snapshots) {
             ws.send(JSON.stringify({ type: "snapshot", id, content: content.toString("base64") }));
         }
@@ -991,9 +1098,9 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
     const file = room.files.get(msg.id);
 
     if (msg.type === "request_state") {
-        const doc = room.docs.get(msg.id);
-        if (doc) {
-            const state = Y.encodeStateAsUpdate(doc);
+        const live = room.live.get(msg.id);
+        if (live) {
+            const state = currentState(live);
             if (state.length > 2) {
                 ws.send(JSON.stringify({ type: "update", id: msg.id, update: Buffer.from(state).toString("base64") }));
             }
@@ -1008,15 +1115,18 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
             sendError(ws, "bad_client", "that edit isn't from your session");
             return;
         }
-        const doc = getDocInRoom(room, msg.id);
-        Y.applyUpdate(doc, update);
-        persistLive(jamId, msg.id, doc);
+        Y.decodeUpdate(update);
+        const live = liveFile(room, msg.id);
+        live.pending.push(update);
+        live.dirty = true;
+        live.sinceCheckpoint++;
         const { from, to } = Y.parseUpdateMeta(update);
         logEvent(jamId, msg.id, me.id, "update", Buffer.from(update), {
             meta: { from: Object.fromEntries(from), to: Object.fromEntries(to) },
             clientId: from.size === 1 ? [...from.keys()][0] : null,
             source: EDIT_SOURCES.has(msg.source) ? msg.source : "tool",
             path: file.path,
+            onSeq: (seq) => { live.seq = Math.max(live.seq, seq); },
         });
         console.log(`[${jamId}] update on ${file.path} from clients:`, [...from.keys()]);
         for (const p of room.peers) if (p !== ws) p.send(raw);

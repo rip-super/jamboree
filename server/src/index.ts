@@ -65,16 +65,6 @@ db.exec(`
     )
 `);
 
-const addedLiveSeq = !(db.prepare("PRAGMA table_info(live_docs)").all() as { name: string }[]).some((col) => col.name === "seq");
-if (addedLiveSeq) db.exec("ALTER TABLE live_docs ADD COLUMN seq INTEGER NOT NULL DEFAULT 0");
-
-const syncLiveSeq = db.prepare(
-    "UPDATE live_docs SET seq = COALESCE((SELECT MAX(seq) FROM edit_log e WHERE e.jam_id = live_docs.jam_id AND e.doc_id = live_docs.file_id), 0) WHERE jam_id = ?"
-);
-if (addedLiveSeq) {
-    for (const { jam_id } of db.prepare("SELECT DISTINCT jam_id FROM live_docs").all() as { jam_id: string }[]) syncLiveSeq.run(jam_id);
-}
-
 db.exec(`INSERT OR IGNORE INTO members (jam_id, user_id, role, joined_at) SELECT id, owner_id, 'owner', created_at FROM jams`);
 
 db.exec(`
@@ -142,6 +132,17 @@ db.exec(`
         PRIMARY KEY (jam_id, client_id)
     )
 `);
+
+
+const addedLiveSeq = !(db.prepare("PRAGMA table_info(live_docs)").all() as { name: string }[]).some((col) => col.name === "seq");
+if (addedLiveSeq) db.exec("ALTER TABLE live_docs ADD COLUMN seq INTEGER NOT NULL DEFAULT 0");
+
+const syncLiveSeq = db.prepare(
+    "UPDATE live_docs SET seq = COALESCE((SELECT MAX(seq) FROM edit_log e WHERE e.jam_id = live_docs.jam_id AND e.doc_id = live_docs.file_id), 0) WHERE jam_id = ?"
+);
+if (addedLiveSeq) {
+    for (const { jam_id } of db.prepare("SELECT DISTINCT jam_id FROM live_docs").all() as { jam_id: string }[]) syncLiveSeq.run(jam_id);
+}
 
 db.exec(`
     CREATE TABLE IF NOT EXISTS  checkpoints (

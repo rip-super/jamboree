@@ -5,31 +5,20 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="robots" content="noindex">
+    <meta name="theme-color" content="#1a1745">
     <title>Join a jam &middot; Jamboree</title>
-    <link rel="icon" href="icon.png" type="image/png">
+    <link rel="icon" href="/icon.png" type="image/png">
     <style>
         :root {
-            --bg: #f6f5fb;
-            --card: #ffffff;
-            --text: #1d1b2e;
-            --muted: #6b6880;
-            --line: #e4e2ee;
-            --accent: #262262;
-            --accent-text: #ffffff;
-            --code-bg: #efedf7;
-        }
-
-        @media (prefers-color-scheme: dark) {
-            :root {
-                --bg: #12111c;
-                --card: #1c1a2b;
-                --text: #edebf7;
-                --muted: #a19eb8;
-                --line: #2e2b44;
-                --accent: #ffc94d;
-                --accent-text: #1a1740;
-                --code-bg: #262338;
-            }
+            color-scheme: dark;
+            --bg: #1a1745;
+            --card: #262262;
+            --text: #ffffff;
+            --muted: #b9b6e0;
+            --line: rgba(255, 255, 255, 0.12);
+            --accent: #4fd6e6;
+            --accent-dark: #2aa5b4;
+            --accent-text: #1a1745;
         }
 
         * {
@@ -42,28 +31,40 @@
             display: grid;
             place-items: center;
             padding: 24px;
-            background: var(--bg);
+            background: radial-gradient(circle at 50% 45%, #2c2873 0%, var(--bg) 70%);
             color: var(--text);
             font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+            overflow-x: hidden;
         }
 
         main {
+            position: relative;
+            z-index: 1;
             width: 100%;
             max-width: 420px;
             padding: 32px;
-            border: 1px solid var(--line);
-            border-radius: 16px;
+            border: 2px solid var(--line);
+            border-radius: 20px;
             background: var(--card);
+            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.4);
             text-align: center;
+            animation: pop 0.45s ease-out 0.5s both;
         }
 
-        .logo {
-            width: 64px;
-            height: 64px;
+        @keyframes pop {
+
+            0%,
+            100% {
+                transform: scale(1);
+            }
+
+            40% {
+                transform: scale(1.03);
+            }
         }
 
         h1 {
-            margin: 16px 0 4px;
+            margin: 0 0 4px;
             font-size: 22px;
         }
 
@@ -75,9 +76,10 @@
         .code {
             display: inline-block;
             margin: 16px 0 24px;
-            padding: 6px 12px;
-            border-radius: 8px;
-            background: var(--code-bg);
+            padding: 6px 14px;
+            border: 2px dashed rgba(169, 139, 255, 0.6);
+            border-radius: 10px;
+            background: rgba(255, 255, 255, 0.06);
             color: var(--text);
             font: 600 18px/1.4 ui-monospace, Menlo, Consolas, monospace;
             letter-spacing: 0.04em;
@@ -87,20 +89,27 @@
         .open {
             display: block;
             padding: 12px 16px;
-            border-radius: 10px;
+            border-radius: 12px;
             background: var(--accent);
             color: var(--accent-text);
-            font-weight: 600;
+            font-weight: 700;
             text-decoration: none;
+            box-shadow: 0 4px 0 var(--accent-dark);
+            transition: transform 0.08s, box-shadow 0.08s;
         }
 
         .open:hover {
-            filter: brightness(1.1);
+            filter: brightness(1.06);
+        }
+
+        .open:active {
+            transform: translateY(2px);
+            box-shadow: 0 2px 0 var(--accent-dark);
         }
 
         .open:focus-visible,
         .alt a:focus-visible {
-            outline: 2px solid var(--muted);
+            outline: 2px solid var(--accent);
             outline-offset: 3px;
         }
 
@@ -112,24 +121,87 @@
         .alt {
             margin-top: 24px;
             padding-top: 16px;
-            border-top: 1px solid var(--line);
+            border-top: 2px solid var(--line);
             font-size: 14px;
         }
 
         .alt a {
-            color: var(--text);
+            color: var(--accent);
         }
 
         [hidden] {
             display: none !important;
         }
+
+        .cursors {
+            position: fixed;
+            inset: 0;
+            z-index: 0;
+            overflow: hidden;
+            pointer-events: none;
+        }
+
+        .cursor {
+            position: absolute;
+            left: var(--cx, 50%);
+            top: var(--cy, 50%);
+            width: var(--size);
+            height: calc(var(--size) * 1.28);
+            transform: translate(-50%, -50%) translate(var(--x), var(--y)) rotate(var(--r)) scale(1);
+            animation: burst 0.5s cubic-bezier(0.34, 1.56, 0.64, 1) var(--delay) both;
+        }
+
+        @keyframes burst {
+            from {
+                transform: translate(-50%, -50%) translate(0, 0) rotate(0deg) scale(0.3);
+                opacity: 0;
+            }
+
+            20% {
+                opacity: 1;
+            }
+
+            to {
+                transform: translate(-50%, -50%) translate(var(--x), var(--y)) rotate(var(--r)) scale(1);
+                opacity: 1;
+            }
+        }
+
+        .cursor svg {
+            display: block;
+            width: 100%;
+            height: 100%;
+            filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.3));
+            animation: float var(--float) ease-in-out calc(var(--delay) + 0.5s) infinite;
+        }
+
+        @keyframes float {
+
+            0%,
+            100% {
+                transform: translate(0, 0) rotate(0deg);
+            }
+
+            50% {
+                transform: translate(var(--fx), var(--fy)) rotate(var(--fr));
+            }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+
+            main,
+            .cursor,
+            .cursor svg {
+                animation: none;
+            }
+        }
     </style>
 </head>
 
 <body>
-    <main>
-        <img class="logo" src="icon.png" alt="">
+    <div class="cursors" id="cursors" aria-hidden="true"></div>
 
+    <main>
         <div id="invite" hidden>
             <h1>You're invited to a jam</h1>
             <p>Opening VS Code with the Jamboree extension…</p>
@@ -171,7 +243,123 @@
             document.getElementById("cursor").href = link("cursor");
             document.getElementById("invite").hidden = false;
 
-            location.href = link("vscode");
+            addEventListener("load", function () {
+                setTimeout(function () {
+                    location.href = link("vscode");
+                }, 800);
+            });
+        })();
+    </script>
+
+    <script>
+        (function () {
+            var N = "#262262";
+            var BODY = "M6 4 L6 52 L18 41 L27 60 L36 56 L27 37 L44 37 Z";
+            var COLORS = ["#ffc94d", "#ff6fa0", "#4fd6e6", "#a98bff", "#6fe3a5", "#ff9a57"];
+            var line = 'fill="none" stroke="' + N + '" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"';
+            var dot = function (x, y, r) { return '<circle cx="' + x + '" cy="' + y + '" r="' + r + '" fill="' + N + '"/>'; };
+            var heart = "M0 1.6 L-2.4 -0.6 A1.3 1.3 0 0 1 0 -1.6 A1.3 1.3 0 0 1 2.4 -0.6 Z";
+            var z = function (x, y, size) { return '<text x="' + x + '" y="' + y + '" font-size="' + size + '" font-weight="800" font-family="system-ui, sans-serif" fill="#fff">z</text>'; };
+
+            var FACES = {
+                happy: '<path d="M11 28 l2.5 -2.5 l2.5 2.5 M19 28 l2.5 -2.5 l2.5 2.5" ' + line + '/><path d="M14 31 h8 a4 4 0 0 1 -8 0 z" fill="' + N + '"/>',
+                angry: '<path d="M11 24.5 l5 2.5 M25 24.5 l-5 2.5" ' + line + '/>' + dot(14, 29.5, 1.6) + dot(22, 29.5, 1.6) + '<ellipse cx="18" cy="34.5" rx="1.8" ry="2.2" fill="' + N + '"/>',
+                sleepy: '<path d="M11 28 q2.5 2.5 5 0 M19 28 q2.5 2.5 5 0 M15.5 32.5 q2.5 2 5 0" ' + line + '/>',
+                surprised: '<path d="M11.5 24 q2.5 -1.5 5 0 M19.5 24 q2.5 -1.5 5 0" ' + line + '/>' + dot(14, 28, 1.9) + dot(22, 28, 1.9) + '<ellipse cx="18" cy="34" rx="2.2" ry="2.8" fill="' + N + '"/>',
+                love: '<path d="' + heart + '" transform="translate(13.5 28) scale(1.15)" fill="' + N + '"/><path d="' + heart + '" transform="translate(22.5 28) scale(1.15)" fill="' + N + '"/><path d="M14.5 31.5 q3.5 3 7 0" ' + line + '/>',
+                wink: '<path d="M11 28 q2.5 -2 5 0" ' + line + '/>' + dot(22, 27.5, 1.7) + '<path d="M14.5 32 q3.5 2.5 7 -0.5" ' + line + '/>',
+                cool: '<path d="M9.5 26.5 h17" ' + line + '/><rect x="10" y="26" width="7" height="4.5" rx="1.8" fill="' + N + '"/><rect x="19" y="26" width="7" height="4.5" rx="1.8" fill="' + N + '"/><path d="M15.5 33.5 q2.5 1.8 5 0" ' + line + '/>',
+                silly: dot(14, 28, 1.6) + dot(22, 28, 1.6) + '<path d="M17 32 v2.2 a1.6 1.6 0 0 0 3.2 0 v-2.2 z" fill="#ff4d6d" stroke="' + N + '" stroke-width="1.2" stroke-linejoin="round"/><path d="M14 32 h8" ' + line + '/>',
+            };
+
+            var WIDE = [-62, 8, 62, 118, 180, 240];
+            var NARROW = [-125, -90, -55, 55, 90, 125];
+            var SIZES = [62, 54, 60, 56, 52, 58];
+
+            function shuffle(list) {
+                for (var i = list.length - 1; i > 0; i--) {
+                    var j = Math.floor(Math.random() * (i + 1));
+                    var t = list[i]; list[i] = list[j]; list[j] = t;
+                }
+                return list;
+            }
+
+            function rand(min, max) {
+                return min + Math.random() * (max - min);
+            }
+
+            var colors = shuffle(COLORS.slice());
+            var faces = shuffle(Object.keys(FACES));
+            var box = document.getElementById("cursors");
+            var card = document.querySelector("main");
+
+            var cursors = SIZES.map(function (size, i) {
+                var el = document.createElement("div");
+                el.className = "cursor";
+                var s = el.style;
+                s.setProperty("--size", size + "px");
+                s.setProperty("--delay", (0.6 + i * 0.06 + rand(0, 0.08)).toFixed(2) + "s");
+                s.setProperty("--float", rand(7, 13).toFixed(1) + "s");
+                s.setProperty("--fx", rand(-14, 14).toFixed(1) + "px");
+                s.setProperty("--fy", rand(-14, 14).toFixed(1) + "px");
+                s.setProperty("--fr", rand(-10, 10).toFixed(1) + "deg");
+                box.appendChild(el);
+                return {
+                    el: el,
+                    size: size,
+                    color: colors[i],
+                    face: faces[i],
+                    jitter: rand(-8, 8),
+                    extra: rand(8, 40),
+                    tilt: rand(10, 25),
+                    wobble: rand(-15, 15),
+                    coin: Math.random() < 0.5,
+                    mirror: null,
+                };
+            });
+
+            function render(c, mirror) {
+                if (c.mirror === mirror) return;
+                c.mirror = mirror;
+                var art = '<path d="' + BODY + '" fill="' + c.color + '" stroke="#fff" stroke-width="3.5" stroke-linejoin="round"/>' + FACES[c.face];
+                if (mirror) art = '<g transform="translate(50 0) scale(-1 1)">' + art + '</g>';
+                if (c.face === "sleepy") art += mirror ? z(9, 22, 9) + z(4, 13, 7) : z(36, 22, 9) + z(42, 13, 7);
+                c.el.innerHTML = '<svg viewBox="0 0 50 64">' + art + '</svg>';
+            }
+
+            function place() {
+                var rect = card.getBoundingClientRect();
+                var hw = rect.width / 2;
+                var hh = rect.height / 2;
+                var cx = rect.left + hw;
+                var cy = rect.top + hh;
+                box.style.setProperty("--cx", cx + "px");
+                box.style.setProperty("--cy", cy + "px");
+                var angles = (innerWidth - rect.width) / 2 < 120 ? NARROW : WIDE;
+
+                cursors.forEach(function (c, i) {
+                    var a = (angles[i] + c.jitter) * Math.PI / 180;
+                    var cos = Math.cos(a);
+                    var sin = Math.sin(a);
+                    var reach = c.size * 0.7 + 24;
+                    var tx = Math.abs(cos) > 0.001 ? (hw + reach) / Math.abs(cos) : Infinity;
+                    var ty = Math.abs(sin) > 0.001 ? (hh + reach) / Math.abs(sin) : Infinity;
+                    var t = Math.min(tx, ty) + c.extra;
+                    var mx = c.size * 0.7;
+                    var my = c.size * 0.9;
+                    var x = Math.max(mx, Math.min(innerWidth - mx, cx + cos * t));
+                    var y = Math.max(my, Math.min(innerHeight - my, cy + sin * t));
+                    var side = cos < -0.5 ? "left" : cos > 0.5 ? "right" : "middle";
+
+                    render(c, side === "left" || (side === "middle" && c.coin));
+                    c.el.style.setProperty("--x", (x - cx).toFixed(1) + "px");
+                    c.el.style.setProperty("--y", (y - cy).toFixed(1) + "px");
+                    c.el.style.setProperty("--r", (side === "left" ? c.tilt : side === "right" ? -c.tilt : c.wobble).toFixed(1) + "deg");
+                });
+            }
+
+            place();
+            addEventListener("resize", place);
         })();
     </script>
 </body>

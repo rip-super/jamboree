@@ -3,6 +3,7 @@
     "displayName": "jamboree",
     "description": "code with chaos and friends!",
     "publisher": "rip-super",
+    "license": "MIT",
     "repository": {
         "type": "git",
         "url": "https://github.com/rip-super/jamboree"

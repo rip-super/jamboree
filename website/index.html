@@ -6,10 +6,430 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Jamboree</title>
     <link rel="icon" href="icon.png" type="image/png">
+    <link rel="stylesheet"
+        href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap">
+    <style>
+        :root {
+            --bg: #1a1745;
+            --bg-2: #2c2873;
+            --card: #262262;
+            --inset: #211d5a;
+            --deep: #1f1b52;
+            --text: #ffffff;
+            --muted: #b9b6e0;
+            --faint: #9591cf;
+            --line: rgba(255, 255, 255, 0.12);
+            --accent: #4fd6e6;
+            --accent-dark: #2aa5b4;
+            --accent-text: #1a1745;
+            --yellow: #ffc94d;
+            --pink: #ff6fa0;
+            --purple: #a98bff;
+            --green: #6fe3a5;
+            --orange: #ff9a57;
+            --hard: rgba(9, 7, 36, 0.6);
+            --sans: "Space Grotesk", system-ui, -apple-system, "Segoe UI", sans-serif;
+            --mono: "Space Mono", ui-monospace, Menlo, Consolas, monospace;
+            color-scheme: dark;
+        }
+
+        * {
+            box-sizing: border-box;
+        }
+
+        html {
+            scroll-behavior: smooth;
+        }
+
+        body {
+            margin: 0;
+            background-color: var(--bg);
+            background-image:
+                radial-gradient(ellipse 70% 900px at 50% -120px, var(--bg-2) 0%, transparent 70%),
+                conic-gradient(rgba(255, 255, 255, 0.022) 25%, transparent 0 50%, rgba(255, 255, 255, 0.022) 0 75%, transparent 0);
+            background-size: 100% 1400px, 48px 48px;
+            background-repeat: no-repeat, repeat;
+            color: var(--text);
+            font: 17px/1.55 var(--sans);
+            -webkit-font-smoothing: antialiased;
+        }
+
+        a {
+            color: inherit;
+        }
+
+        .wrap {
+            max-width: 1280px;
+            margin: 0 auto;
+            padding: 0 20px;
+        }
+
+        .label {
+            font: 700 11px/1.4 var(--mono);
+            letter-spacing: 0.12em;
+            text-transform: uppercase;
+            color: var(--faint);
+        }
+
+        .nav {
+            border-bottom: 2px solid var(--line);
+        }
+
+        .nav .wrap {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            height: 68px;
+        }
+
+        .brand {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            text-decoration: none;
+            font-weight: 700;
+            font-size: 21px;
+            letter-spacing: -0.02em;
+        }
+
+        .brand img {
+            width: 34px;
+            height: 34px;
+            border-radius: 9px;
+        }
+
+        .nav-links {
+            display: flex;
+            align-items: center;
+            gap: 26px;
+        }
+
+        .nav-links a:not(.btn) {
+            color: var(--muted);
+            text-decoration: none;
+            font: 400 13px var(--mono);
+            transition: color 0.15s;
+        }
+
+        .nav-links a:not(.btn):hover {
+            color: var(--text);
+        }
+
+        .btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 10px;
+            padding: 14px 24px;
+            border: 0;
+            border-radius: 12px;
+            background: var(--accent);
+            color: var(--accent-text);
+            font: 700 16px/1.2 var(--sans);
+            text-decoration: none;
+            cursor: pointer;
+        }
+
+        .btn:hover {
+            filter: brightness(1.06);
+        }
+
+        .btn-ghost {
+            padding: 12px 22px;
+            border: 2px solid var(--line);
+            background: rgba(255, 255, 255, 0.06);
+            color: var(--text);
+        }
+
+        .btn-sm {
+            padding: 9px 16px;
+            border-radius: 10px;
+            font-size: 14px;
+        }
+
+        .hero {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr);
+            gap: 56px;
+            align-items: center;
+            padding-top: 84px;
+            padding-bottom: 96px;
+        }
+
+        h1 {
+            margin: 0;
+            font-size: clamp(40px, 4.9vw, 62px);
+            line-height: 1.02;
+            letter-spacing: -0.04em;
+            font-weight: 700;
+        }
+
+        .lede {
+            max-width: 470px;
+            margin: 26px 0 34px;
+            color: var(--muted);
+            font-size: 19px;
+        }
+
+        .cta-row {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 14px;
+        }
+
+        .fine {
+            margin: 22px 0 0;
+            color: var(--faint);
+            font: 400 12px/1.7 var(--mono);
+        }
+
+        .shot {
+            margin: 0;
+            padding: 20px 22px;
+            overflow-x: auto;
+            border: 2px solid var(--line);
+            border-radius: 18px;
+            background: var(--card);
+            color: #ece9ff;
+            font: 400 14px/1.7 var(--mono);
+        }
+
+        section {
+            padding: 64px 0;
+        }
+
+        .sh {
+            margin: 0 0 10px;
+            font-size: clamp(27px, 3.4vw, 36px);
+            line-height: 1.1;
+            letter-spacing: -0.03em;
+            font-weight: 700;
+        }
+
+        .sub {
+            max-width: 640px;
+            margin: 0 0 30px;
+            color: var(--muted);
+        }
+
+        .how {
+            display: grid;
+            gap: 12px;
+            margin: 0;
+            padding-left: 22px;
+            color: var(--muted);
+        }
+
+        .card {
+            border: 2px solid var(--line);
+            border-radius: 20px;
+            background: var(--card);
+        }
+
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 18px;
+        }
+
+        .feat {
+            padding: 24px;
+        }
+
+        .emoji-ic {
+            display: block;
+            margin-bottom: 14px;
+            font-size: 30px;
+            line-height: 1;
+        }
+
+        .feat h3 {
+            margin: 0 0 6px;
+            font-size: 19px;
+            letter-spacing: -0.01em;
+        }
+
+        .feat p {
+            margin: 0;
+            color: var(--muted);
+            font-size: 15px;
+        }
+
+        .install {
+            display: inline-block;
+            margin: 0;
+            padding: 14px 20px;
+            border: 2px dashed rgba(169, 139, 255, 0.6);
+            border-radius: 12px;
+            background: rgba(255, 255, 255, 0.05);
+            font: 700 15px var(--mono);
+        }
+
+        footer {
+            padding: 28px 0 44px;
+            border-top: 2px solid var(--line);
+        }
+
+        footer .wrap {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            color: var(--faint);
+            font: 400 13px var(--mono);
+        }
+
+        footer .brand {
+            font-size: 17px;
+            color: var(--text);
+        }
+
+        footer .brand img {
+            width: 26px;
+            height: 26px;
+            border-radius: 7px;
+        }
+
+        .heart {
+            color: var(--pink);
+        }
+
+        @media (max-width: 960px) {
+            .hero {
+                grid-template-columns: minmax(0, 1fr);
+                gap: 64px;
+                padding-top: 56px;
+                padding-bottom: 84px;
+            }
+
+            .lede {
+                max-width: 560px;
+            }
+
+            .grid {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+        }
+
+        @media (max-width: 760px) {
+            .nav-links a:not(.btn) {
+                display: none;
+            }
+        }
+
+        @media (max-width: 560px) {
+            body {
+                font-size: 16px;
+            }
+
+            .lede {
+                font-size: 17px;
+            }
+
+            .grid {
+                grid-template-columns: minmax(0, 1fr);
+            }
+
+            footer .wrap {
+                flex-direction: column;
+                align-items: flex-start;
+            }
+        }
+    </style>
 </head>
 
 <body>
-    hi :)
+    <nav class="nav" id="nav">
+        <div class="wrap">
+            <a href="#top" class="brand">
+                <img src="icon.png" alt="" width="34" height="34">
+                <span>jamboree</span>
+            </a>
+            <div class="nav-links">
+                <a href="#how">how it works</a>
+                <a href="#features">features</a>
+                <a class="btn btn-sm" href="https://marketplace.visualstudio.com/items?itemName=rip-super.jamboree" target="_blank" rel="noopener">get
+                    jamboree</a>
+            </div>
+        </div>
+    </nav>
+
+    <main id="top">
+        <div class="wrap hero">
+            <div class="hero-copy">
+                <h1>code together, have fun</h1>
+                <p class="lede">jamboree is a vs code extension for you &amp; your friends. it turns any folder into a jam: send your friends a link
+                    and everyone edits the same files, live, right inside vs code.</p>
+                <div class="cta-row">
+                    <a class="btn" href="https://marketplace.visualstudio.com/items?itemName=rip-super.jamboree" target="_blank"
+                        rel="noopener">install</a>
+                    <a class="btn btn-ghost" href="https://github.com/rip-super/jamboree" target="_blank" rel="noopener">github</a>
+                </div>
+                <p class="fine">no account needed - invite links open in vs code, insiders &amp; cursor</p>
+            </div>
+
+            <pre class="shot"># lunch roulette
+crew = ["adam", "priya", "sam", "elena"]
+
+def pick(places):
+    if "salad bar" in places:
+        return "fine, just once"
+    return random.choice(places)</pre>
+        </div>
+    </main>
+
+    <section id="install">
+        <div class="wrap">
+            <h2 class="sh">install</h2>
+            <p class="sub">paste this into vs code's quick open, or grab it from the marketplace.</p>
+            <pre class="install">ext install rip-super.jamboree</pre>
+        </div>
+    </section>
+
+    <section id="how">
+        <div class="wrap">
+            <h2 class="sh">how it works</h2>
+            <p class="sub">make a jam from any folder and send your friends the link.</p>
+            <ol class="how">
+                <li>create a jam from any folder you've got open</li>
+                <li>send the invite link, or just the short code</li>
+                <li>they click it, vs code opens, they pick a folder. that's it</li>
+            </ol>
+        </div>
+    </section>
+
+    <section id="features">
+        <div class="wrap">
+            <h2 class="sh">features</h2>
+            <p class="sub">the short version.</p>
+            <div class="grid">
+                <article class="card feat">
+                    <span class="emoji-ic" aria-hidden="true">⌨️</span>
+                    <h3>live editing</h3>
+                    <p>edits sync letter by letter as people type, right inside vs code.</p>
+                </article>
+                <article class="card feat">
+                    <span class="emoji-ic" aria-hidden="true">🔗</span>
+                    <h3>invite links</h3>
+                    <p>send a link and it opens straight in vs code. no ports, no config.</p>
+                </article>
+                <article class="card feat">
+                    <span class="emoji-ic" aria-hidden="true">👻</span>
+                    <h3>no account needed</h3>
+                    <p>start as a guest. sign in with github whenever you want your jams on another computer.</p>
+                </article>
+            </div>
+        </div>
+    </section>
+
+    <footer>
+        <div class="wrap">
+            <a class="brand" href="#top"><img src="icon.png" alt="" width="26" height="26"><span>jamboree</span></a>
+            <span>made with <span class="heart">&lt;3</span> for you &amp; your friends</span>
+        </div>
+    </footer>
 </body>
 
 </html>

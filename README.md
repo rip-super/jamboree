@@ -79,8 +79,8 @@ those stay right there on your computer. if you want more control, you can add a
 
 ## tech stack
 
-| TypeScript, Node.js, [Hono](https://hono.dev/), [better-sqlite3](https://github.com/WiseLibs/better-sqlite3), Yjs |
-| website | plain HTML, CSS and JavaScript |
+extension/server: TypeScript, Node.js, [Hono](https://hono.dev/), [better-sqlite3](https://github.com/WiseLibs/better-sqlite3), [Yjs](https://yjs.dev)
+website: plain HTML, CSS and JavaScript
 
 (if youre still using express pls switch to hono 🔛🔝)
 
@@ -118,19 +118,18 @@ you only need this if you wanna work on jamboree or host your own server. if you
 1. clone the repo
    ```sh
    git clone https://github.com/rip-super/jamboree.git
-stall
    ```
-3. start the server on `http://localhost:6006`
+2. start the server on `http://localhost:6006`
    ```sh
    npm run dev -w server
    ```
    the database gets created automagically at `server/jamboree.db`
-4. in a second terminal, build the extension
+3. in a second terminal, build the extension
    ```sh
    npm run compile -w extension
    ```
-5. open the repo in vscode and press `F5` (**Run Extension**)
-6. in the window that opens, set `jamboree.serverUrl` to `http://localhost:6006` and reload the window
+4. open the repo in vscode and press `F5` (**Run Extension**)
+5. in the window that opens, set `jamboree.serverUrl` to `http://localhost:6006` and reload the window
 
 while youre working on it, `npm run watch -w extension` rebuilds as you save
 

@@ -6,6 +6,7 @@ import { createNodeWebSocket } from "@hono/node-ws";
 import * as Y from "yjs";
 import Database from "better-sqlite3";
 import { createHash, randomBytes } from "node:crypto";
+import { gunzipSync, gzipSync } from "node:zlib";
 
 const app = new Hono();
 const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
@@ -91,9 +92,20 @@ db.exec(`
         hash TEXT PRIMARY KEY,
         data BLOB NOT NULL,
         stored_bytes INTEGER NOT NULL,
-        ref_count INTEGER NOT NULL
+        ref_count INTEGER NOT NULL,
+        gzip INTEGER NOT NULL DEFAULT 0,
+        size INTEGER
     )
 `);
+
+{
+    const columns = new Set((db.prepare("PRAGMA table_info(blobs)").all() as { name: string }[]).map((col) => col.name));
+    if (!columns.has("gzip")) db.exec("ALTER TABLE blobs ADD COLUMN gzip INTEGER NOT NULL DEFAULT 0");
+    if (!columns.has("size")) {
+        db.exec("ALTER TABLE blobs ADD COLUMN size INTEGER");
+        db.exec("UPDATE blobs SET size = LENGTH(data)");
+    }
+}
 
 db.exec(`
     CREATE TABLE IF NOT EXISTS snapshots (
@@ -471,7 +483,7 @@ function currentState(file: LiveFile): Uint8Array {
 }
 
 const insertOrBumpBlob = db.prepare(
-    "INSERT INTO blobs (hash, data, stored_bytes, ref_count) VALUES (?, ?, ?, 1) ON CONFLICT(hash) DO UPDATE SET ref_count = ref_count + 1"
+    "INSERT INTO blobs (hash, data, stored_bytes, ref_count, gzip, size) VALUES (?, ?, ?, 1, 1, ?) ON CONFLICT(hash) DO UPDATE SET ref_count = ref_count + 1"
 );
 const decrementBlob = db.prepare("UPDATE blobs SET ref_count = ref_count - 1 WHERE hash = ?");
 const deleteEmptyBlob = db.prepare("DELETE FROM blobs WHERE hash = ? AND ref_count <= 0");
@@ -490,12 +502,11 @@ function releaseBlob(hash: string) {
     deleteEmptyBlob.run(hash);
 }
 
-function storeSnapshot(jamId: string, fileId: string, content: Buffer) {
-    const hash = hashOf(content);
+function storeSnapshot(jamId: string, fileId: string, hash: string, gzipped: Buffer, size: number) {
     const oldPointer = getPointer.get(jamId, fileId) as { hash: string } | undefined;
     if (oldPointer?.hash === hash) return;
 
-    insertOrBumpBlob.run(hash, content, content.length);
+    insertOrBumpBlob.run(hash, gzipped, gzipped.length, size);
     upsertPointer.run(jamId, fileId, hash, Date.now());
     if (oldPointer) releaseBlob(oldPointer.hash);
 }
@@ -509,12 +520,14 @@ function removeSnapshot(jamId: string, fileId: string) {
 
 type Peer = { send(d: any): void };
 
+interface SnapshotInfo { hash: string, size: number };
+
 interface JamRoom {
     tree: Y.Doc,
     clients: Map<number, string>,
     files: Map<string, TreeEntry & { path: string }>;
     live: Map<string, LiveFile>;
-    snapshots: Map<string, Buffer>;
+    snapshots: Map<string, SnapshotInfo>;
     peers: Set<Peer>;
 }
 
@@ -611,13 +624,13 @@ function loadRoom(jamId: string): JamRoom {
         if (room.live.has(fileId) || file.dirty) room.live.set(fileId, file);
     }
     for (const row of db.prepare(
-        "SELECT s.file_id as file_id, b.data as data FROM snapshots s JOIN blobs b ON b.hash = s.hash WHERE s.jam_id = ?"
-    ).all(jamId) as { file_id: string; data: Buffer }[]) {
+        "SELECT s.file_id as file_id, s.hash as hash, b.size as size FROM snapshots s JOIN blobs b ON b.hash = s.hash WHERE s.jam_id = ?"
+    ).all(jamId) as { file_id: string; hash: string; size: number | null }[]) {
         if (room.files.get(row.file_id)?.kind !== "snapshot") {
             removeSnapshot(jamId, row.file_id);
             continue;
         }
-        room.snapshots.set(row.file_id, row.data);
+        room.snapshots.set(row.file_id, { hash: row.hash, size: row.size ?? 0 });
     }
 
     watchTree(jamId, room);
@@ -721,7 +734,7 @@ function dropRoomIfEmpty(jamId: string) {
     }
 }
 
-const MIN_PROTOCOL = 3;
+const MIN_PROTOCOL = 4;
 const ALWAYS_LOCAL = new Set(["node_modules", ".git", ".vscode", ".jamboree"]);
 
 function comparableSegment(segment: string): string {
@@ -997,10 +1010,71 @@ app.get("/jams/:id/files/:fileId/replay", (c) => {
     const seq = c.req.query("seq") === undefined ? Number.MAX_SAFE_INTEGER : Number(c.req.query("seq"));
     if (!Number.isSafeInteger(seq) || seq < 0) return c.json({ error: "seq must be a whole number" }, 400);
     return c.json({ fileId, ...replay(jamId, fileId, seq) });
-})
+});
+
+const SHA256 = /^[0-9a-f]{64}$/;
+const getBlob = db.prepare("SELECT data, gzip FROM blobs WHERE hash = ?");
+const jamHasBlob = db.prepare("SELECT 1 FROM snapshots WHERE jam_id = ? AND hash = ? LIMIT 1");
+
+app.put("/jams/:id/files/:fileId/snapshot", async (c) => {
+    const user = userFromRequest(c);
+    if (!user) return c.json({ error: "invalid token" }, 401);
+    const jamId = c.req.param("id");
+    const fileId = c.req.param("fileId");
+    if (!membershipOf.get(jamId, user.id)) return c.json({ error: "no such jam" }, 404);
+
+    const hash = c.req.header("x-sha256") ?? "";
+    if (!SHA256.test(hash)) return c.json({ error: "x-sha256 must be the sha-256 of the file" }, 400);
+    if (c.req.header("content-encoding") !== "gzip") return c.json({ error: "snapshots must be uploaded gzipped" }, 415);
+
+    const room = rooms.get(jamId) ?? loadRoom(jamId);
+    try {
+        const file = room.files.get(fileId);
+        if (file?.kind !== "snapshot") return c.json({ error: "that file isn't a snapshot in this jam" }, 404);
+
+        const gzipped = Buffer.from(await c.req.arrayBuffer());
+        let content: Buffer;
+        try {
+            content = gunzipSync(gzipped);
+        } catch {
+            return c.json({ error: "that upload isn't valid gzip" }, 400);
+        }
+        if (hashOf(content) !== hash) return c.json({ error: "the upload doesn't match its hash" }, 400);
+
+        storeSnapshot(jamId, fileId, hash, gzipped, content.length);
+        const info = { hash, size: content.length };
+        room.snapshots.set(fileId, info);
+        logEvent(jamId, fileId, user.id, "snapshot", null, { meta: { hash, size: info.size }, source: "tool", path: file.path });
+        console.log(`[${jamId}] snapshot ${file.path}, ${info.size} bytes (${gzipped.length} gzipped)`);
+
+        const msg = JSON.stringify({ type: "snapshot", id: fileId, ...info });
+        for (const p of room.peers) p.send(msg);
+        return c.json(info);
+    } finally {
+        dropRoomIfEmpty(jamId);
+    }
+});
+
+app.get("/jams/:id/blobs/:hash", async (c) => {
+    const user = userFromRequest(c);
+    if (!user) return c.json({ error: "invalid token" }, 401);
+    const jamId = c.req.param("id");
+    const hash = c.req.param("hash");
+
+    if (!membershipOf.get(jamId, user.id)) return c.json({ error: "no such jam" }, 404);
+    if (!SHA256.test(hash) || !jamHasBlob.get(jamId, hash)) return c.json({ error: "no such snapshot" }, 404);
+    const blob = getBlob.get(hash) as { data: Buffer; gzip: number } | undefined;
+    if (!blob) return c.json({ error: "no such snapshot" }, 404);
+    return c.body(new Uint8Array(blob.gzip ? blob.data : gzipSync(blob.data)), 200, {
+        "content-type": "application/octet-stream",
+        "content-encoding": "gzip",
+        "x-sha256": hash,
+        "cache-control": "private, max-age=31536000, immutable",
+    })
+});
 
 const connectionJam = new Map<object, string>();
-const FILE_MESSAGES = new Set(["request_state", "update", "snapshot"]);
+const FILE_MESSAGES = new Set(["request_state", "update"]);
 
 function sendError(ws: WSContext, code: string, message: string) {
     ws.send(JSON.stringify({ type: "error", code, message }));
@@ -1063,8 +1137,8 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
             ws.send(JSON.stringify({ type: "update", id, update: Buffer.from(update).toString("base64"), sv }));
         }
         console.log(`room ${jam.id}: sent ${room.live.size} live doc(s) to ${me.name}, ${sent} bytes`);
-        for (const [id, content] of room.snapshots) {
-            ws.send(JSON.stringify({ type: "snapshot", id, content: content.toString("base64") }));
+        for (const [id, info] of room.snapshots) {
+            ws.send(JSON.stringify({ type: "snapshot", id, ...info }));
         }
         ws.send(JSON.stringify({ type: "synced" }));
         broadcastPresence(room);
@@ -1130,16 +1204,6 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
             onSeq: (seq) => { live.seq = Math.max(live.seq, seq); },
         });
         console.log(`[${jamId}] update on ${file.path} from clients:`, [...from.keys()]);
-        for (const p of room.peers) if (p !== ws) p.send(raw);
-    }
-
-    if (msg.type === "snapshot") {
-        if (file?.kind !== "snapshot") return;
-        const content = Buffer.from(msg.content, "base64");
-        storeSnapshot(jamId, msg.id, content);
-        room.snapshots.set(msg.id, content);
-        logEvent(jamId, msg.id, me.id, "snapshot", content, { source: "tool", path: file.path });
-        console.log(`[${jamId}] snapshot ${file.path}, ${msg.content.length} b64 chars`);
         for (const p of room.peers) if (p !== ws) p.send(raw);
     }
 }

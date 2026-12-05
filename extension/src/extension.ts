@@ -4,6 +4,8 @@ import * as vscode from "vscode";
 import * as Y from "yjs";
 import WebSocket from "ws";
 import { createHash, randomBytes } from "node:crypto";
+import { gzip } from "node:zlib";
+import { promisify } from "node:util";
 import * as os from "node:os";
 import { minimatch } from "minimatch";
 import ignoreLib from "ignore";
@@ -30,9 +32,11 @@ const TOKEN_KEY = "jamboree.token";
 const BINDINGS_KEY = "jamboree.bindings";
 
 const SNAPSHOT_SIZE_LIMIT = 2 * 1024 * 1024;
+const SHA256 = /^[0-9a-f]{64}$/;
+const gzipAsync = promisify(gzip);
 const HEARTBEAT_MS = 30_000;
 
-const PROTOCOL_VERSION = 3;
+const PROTOCOL_VERSION = 4;
 
 const IGNORE = ["node_modules", ".git", ".vscode", ".jamboree"];
 const EXCLUDE = `**/{${IGNORE.join(",")}}/**`;
@@ -419,7 +423,8 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     let reconciled = false;
     let clientId: number | null = null;
 
-    const catchup = new Map<string, { bytes: Uint8Array; rawUpdate?: Uint8Array; serverSv?: Uint8Array }>();
+    type Catchup = { hash: string, bytes?: Uint8Array; rawUpdate?: Uint8Array; serverSv?: Uint8Array }
+    const catchup = new Map<string, Catchup>();
 
     const cacheDir = vscode.Uri.joinPath(context.globalStorageUri, "docs", jam.jamId);
     const cache = new Map<string, Uint8Array>();
@@ -558,14 +563,55 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
     }
 
-    function sendSnapshot(path: string, bytes: Uint8Array) {
-        const entry = entryAt(path);
-        if (!entry) return;
+    async function uploadSnapshot(path: string, entry: TreeEntry, bytes: Uint8Array) {
         const hash = hashBytes(bytes);
         if (lastSnapshotHash.get(entry.id) === hash) return;
-        lastSnapshotHash.set(entry.id, hash);
-        touchBaseline(path, { id: entry.id, hash });
-        send({ type: "snapshot", id: entry.id, content: Buffer.from(bytes).toString("base64") });
+        try {
+            const res = await fetch(`${serverUrl()}/jams/${jam.jamId}/files/${entry.id}/snapshot`, {
+                method: "PUT",
+                headers: { authorization: `Bearer ${token}`, "content-type": "application/octet-stream", "content-encoding": "gzip", "x-sha256": hash },
+                body: await gzipAsync(bytes),
+                signal: AbortSignal.timeout(120_000),
+            });
+            if (!res.ok) throw new Error(`server said ${res.status}`);
+            lastSnapshotHash.set(entry.id, hash);
+            if (entryAt(path)?.id === entry.id) touchBaseline(path, { id: entry.id, hash });
+        } catch { }
+    }
+
+    async function downloadSnapshot(hash: string): Promise<Uint8Array | null> {
+        try {
+            const res = await fetch(`${serverUrl()}/jams/${jam.jamId}/blobs/${hash}`, {
+                headers: { authorization: `Bearer ${token}` },
+                signal: AbortSignal.timeout(120_000),
+            });
+            if (res.ok) {
+                const bytes = new Uint8Array(await res.arrayBuffer());
+                if (hashBytes(bytes) === hash) return bytes;
+            }
+        } catch { }
+
+        return null;
+    }
+
+    async function receiveSnapshot(id: string, hash: string) {
+        const path = pathOfId.get(id);
+        const uri = path ? jamUri(path) : null;
+        if (!path || !uri) return;
+
+        const readLocal = async () => { try { return await vscode.workspace.fs.readFile(uri); } catch { return null; } };
+        let local = await readLocal();
+        if (!local || hashBytes(local) !== hash) {
+            const bytes = await downloadSnapshot(hash);
+            if (!bytes || pathOfId.get(id) !== path) return;
+            local = await readLocal();
+            if (!local || hashBytes(local) !== hash) {
+                await writeBinaryToDisk(path, bytes);
+            }
+        }
+
+        lastSnapshotHash.set(id, hash);
+        touchBaseline(path, { id, hash });
     }
 
     async function writeBinaryToDisk(path: string, bytes: Uint8Array) {
@@ -715,7 +761,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         if (replaced) forget(replaced.id);
 
         if (entry.kind === "snapshot") {
-            sendSnapshot(path, bytes);
+            void uploadSnapshot(path, entry, bytes);
             return;
         }
         getDoc(entry.id, decoder.decode(bytes), true);
@@ -871,12 +917,13 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         } catch { }
     }
 
-    function cachedOnly(id: string): { bytes: Uint8Array, rawUpdate?: Uint8Array; serverSv: Uint8Array } | undefined {
+    function cachedOnly(id: string): Catchup | undefined {
         const cached = cache.get(id);
         if (!cached) return undefined;
         const scratch = new Y.Doc();
         Y.applyUpdate(scratch, cached);
-        return { bytes: encoder.encode(scratch.getText("content").toString()), serverSv: Y.encodeStateVector(new Map()) };
+        const bytes = encoder.encode(scratch.getText("content").toString());
+        return { hash: hashBytes(bytes), bytes, serverSv: Y.encodeStateVector(new Map()) };
     }
 
     async function reconcile() {
@@ -891,15 +938,17 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             try { localBytes.set(path, await vscode.workspace.fs.readFile(uri)); } catch { }
         }
 
-        type Remote = { entry: TreeEntry; bytes: Uint8Array; rawUpdate?: Uint8Array; serverSv?: Uint8Array };
+        const EMPTY_HASH = hashBytes(new Uint8Array());
+        type Remote = Catchup & { entry: TreeEntry };
         const remotes = new Map<string, Remote>();
         const pending = new Set<string>();
         for (const [path, entry] of paths.entries()) {
             if (!isTreeEntry(entry)) continue;
             const got = catchup.get(entry.id) ?? (entry.kind === "live" ? cachedOnly(entry.id) : undefined);
             if (entry.kind === "snapshot" && !got) pending.add(path);
-            else remotes.set(path, { entry, bytes: got?.bytes ?? new Uint8Array(), rawUpdate: got?.rawUpdate, serverSv: got?.serverSv });
+            else remotes.set(path, { hash: EMPTY_HASH, bytes: new Uint8Array(), ...got, entry });
         }
+        const transfers: Promise<void>[] = [];
 
         for (const [path, base] of Object.entries(liveBaseline)) {
             if (!base.id || remotes.get(path)?.entry.id === base.id) continue;
@@ -922,28 +971,30 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         function acceptRemote(path: string, remote: Remote) {
             const { id, kind } = remote.entry;
             if (kind === "snapshot") {
-                lastSnapshotHash.set(id, hashBytes(remote.bytes));
-                writeBinaryToDisk(path, remote.bytes);
+                lastSnapshotHash.set(id, remote.hash);
+                transfers.push(downloadSnapshot(remote.hash).then((bytes) => {
+                    if (bytes && pathOfId.get(id) === path) return writeBinaryToDisk(path, bytes);
+                }));
             } else {
                 suppressDiskWrite.add(id);
                 const { ytext } = remote.rawUpdate ? applyKnownUpdate(id, remote.rawUpdate) : getDoc(id, undefined, true);
                 suppressDiskWrite.delete(id);
                 applyToEditor(path, ytext.toString());
             }
-            liveBaseline[path] = { id, hash: hashBytes(remote.bytes) };
+            liveBaseline[path] = { id, hash: remote.hash };
         }
 
         function adoptRemote(path: string, remote: Remote) {
             const { id, kind } = remote.entry;
             if (kind === "snapshot") {
-                lastSnapshotHash.set(id, hashBytes(remote.bytes));
+                lastSnapshotHash.set(id, remote.hash);
             } else {
                 suppressDiskWrite.add(id);
                 if (remote.rawUpdate) applyKnownUpdate(id, remote.rawUpdate);
                 else getDoc(id, undefined, true);
                 suppressDiskWrite.delete(id);
             }
-            liveBaseline[path] = { id, hash: hashBytes(remote.bytes) };
+            liveBaseline[path] = { id, hash: remote.hash };
         }
 
         function keepLocalAndUpload(path: string, bytes: Uint8Array, remote?: Remote) {
@@ -955,7 +1006,8 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
 
             const { id } = remote.entry;
             if (kind === "snapshot") {
-                sendSnapshot(path, bytes);
+                lastSnapshotHash.set(id, remote.hash);
+                transfers.push(uploadSnapshot(path, remote.entry, bytes));
             } else {
                 const { ydoc, ytext } = getDoc(id, undefined, true);
                 suppressDiskWrite.add(id);
@@ -974,7 +1026,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             const remote = remotes.get(path);
             const hasBaseline = baselineHash !== undefined;
             const localHash = local ? hashBytes(local) : MISSING;
-            const remoteHash = remote ? hashBytes(remote.bytes) : MISSING;
+            const remoteHash = remote ? remote.hash : MISSING;
 
             if (!hasBaseline && !local && remote) { acceptRemote(path, remote); continue; }
             if (!hasBaseline && local && !remote) { keepLocalAndUpload(path, local); continue; }
@@ -1022,6 +1074,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         cache.clear();
 
         catchup.clear();
+        await Promise.all(transfers);
         await flushBaselineNow();
         if (conflicts > 0) {
             vscode.window.showWarningMessage(
@@ -1065,7 +1118,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             }
 
             if (entry.kind === "snapshot") {
-                sendSnapshot(path, bytes);
+                void uploadSnapshot(path, entry, bytes);
                 return;
             }
 
@@ -1181,6 +1234,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         }
 
         if ((msg.type === "update" || msg.type === "snapshot") && (typeof msg.id !== "string" || !FILE_ID.test(msg.id))) return;
+        if (msg.type === "snapshot" && (typeof msg.hash !== "string" || !SHA256.test(msg.hash))) return;
 
         if (!reconciled && msg.type === "update") {
             const rawUpdate = new Uint8Array(Buffer.from(msg.update, "base64"));
@@ -1189,11 +1243,12 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             if (cached) Y.applyUpdate(scratch, cached);
             Y.applyUpdate(scratch, rawUpdate);
             const serverSv = typeof msg.sv === "string" ? new Uint8Array(Buffer.from(msg.sv, "base64")) : undefined;
-            catchup.set(msg.id, { bytes: encoder.encode(scratch.getText("content").toString()), rawUpdate, serverSv });
+            const bytes = encoder.encode(scratch.getText("content").toString());
+            catchup.set(msg.id, { hash: hashBytes(bytes), bytes, rawUpdate, serverSv });
             return;
         }
         if (!reconciled && msg.type === "snapshot") {
-            catchup.set(msg.id, { bytes: new Uint8Array(Buffer.from(msg.content, "base64")) });
+            catchup.set(msg.id, { hash: msg.hash });
             return;
         }
 
@@ -1203,13 +1258,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         }
 
         if (msg.type === "snapshot") {
-            const bytes = new Uint8Array(Buffer.from(msg.content, "base64"));
-            const hash = hashBytes(bytes);
-            lastSnapshotHash.set(msg.id, hash);
-            const path = pathOfId.get(msg.id);
-            if (!path) return;
-            touchBaseline(path, { id: msg.id, hash });
-            writeBinaryToDisk(path, bytes);
+            void receiveSnapshot(msg.id, msg.hash);
         }
     });
 

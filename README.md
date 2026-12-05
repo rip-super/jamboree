@@ -13,9 +13,9 @@ so basically, jamboree is a vscode extension that turns any folder into a **jam*
 everyone gets an actual copy of the project on their own computer, so you get to keep your theme, keybinds, extensions and stuff. and if you lose connection, just keep typing, jamboree will sort it out when you reconnect :)
 
 <div align="center">
-  <img width="850" src="put an image here :3">
-  <img width="850" src="put an image here :3">
-  <img width="850" src="put an image here :3">
+  <img width="400" height="559" alt="image" src="https://github.com/user-attachments/assets/fc8095e7-344c-46b0-8cad-09c734e5ef10" />
+  <img width="1513" height="385" alt="image" src="https://github.com/user-attachments/assets/d5c5b8b1-6239-4ab9-a0f2-fca017983714" />
+  <img width="1081" height="889" alt="image" src="https://github.com/user-attachments/assets/c8921299-a028-48ff-a5f3-f6ac23b7d05a" />
 </div>
 
 ## try it
@@ -85,17 +85,6 @@ those stay right there on your computer. if you want more control, you can add a
 (if youre still using express pls switch to hono 🔛🔝)
 
 ## how it works
-
-*this is the first time ive used a mermaid diagram so srry if it looks like crap but i hope i can get my point across :3*
-
-```mermaid
-flowchart LR
-    A[VS Code + Jamboree] <-->|WebSocket: live edits| S[Jamboree server]
-    B[VS Code + Jamboree] <-->|WebSocket: live edits| S
-    A <-->|HTTP: whole files| S
-    B <-->|HTTP: whole files| S
-    S --> D[(SQLite)]
-```
 
 - **every text file is a yjs document.** yjs is a library that implements [CRDTs](https://crdt.tech/), which is how you can have multiple people editing the exact same thing and everyone still ends up with the same text
 - **the folder structure gets its own yjs doc** (the tree), and every file gets a permanent id, so renames actually sync as renames

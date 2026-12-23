@@ -4,12 +4,17 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Jamboree</title>
+    <meta name="theme-color" content="#1a1745">
+    <meta name="description" content="Jamboree is a VS Code extension for coding with your friends. Send a link and everyone edits the same files, live.">
+    <title>Jamboree &middot; code with chaos and friends</title>
     <link rel="icon" href="icon.png" type="image/png">
-    <link rel="stylesheet"
-        href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap">
+    <script>document.documentElement.classList.add("js")</script>
     <style>
         :root {
+            color-scheme: dark;
             --bg: #1a1745;
             --bg-2: #2c2873;
             --card: #262262;
@@ -30,7 +35,6 @@
             --hard: rgba(9, 7, 36, 0.6);
             --sans: "Space Grotesk", system-ui, -apple-system, "Segoe UI", sans-serif;
             --mono: "Space Mono", ui-monospace, Menlo, Consolas, monospace;
-            color-scheme: dark;
         }
 
         * {
@@ -39,6 +43,7 @@
 
         html {
             scroll-behavior: smooth;
+            scroll-padding-top: 84px;
         }
 
         body {
@@ -54,8 +59,27 @@
             -webkit-font-smoothing: antialiased;
         }
 
+        main,
+        footer {
+            overflow-x: clip;
+        }
+
+        ::selection {
+            background: var(--pink);
+            color: var(--bg);
+        }
+
         a {
             color: inherit;
+        }
+
+        :focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 3px;
+        }
+
+        [hidden] {
+            display: none !important;
         }
 
         .wrap {
@@ -72,7 +96,18 @@
         }
 
         .nav {
-            border-bottom: 2px solid var(--line);
+            position: sticky;
+            top: 0;
+            z-index: 50;
+            background: rgba(26, 23, 69, 0.72);
+            -webkit-backdrop-filter: blur(12px);
+            backdrop-filter: blur(12px);
+            border-bottom: 2px solid transparent;
+            transition: border-color 0.2s;
+        }
+
+        .nav.scrolled {
+            border-bottom-color: var(--line);
         }
 
         .nav .wrap {
@@ -96,6 +131,11 @@
             width: 34px;
             height: 34px;
             border-radius: 9px;
+            transition: transform 0.35s cubic-bezier(0.34, 1.56, 0.64, 1);
+        }
+
+        .brand:hover img {
+            transform: rotate(-10deg) scale(1.08);
         }
 
         .nav-links {
@@ -128,10 +168,25 @@
             font: 700 16px/1.2 var(--sans);
             text-decoration: none;
             cursor: pointer;
+            box-shadow: 0 4px 0 var(--accent-dark);
+            transition: transform 0.08s, box-shadow 0.08s, filter 0.15s, background-color 0.15s;
         }
 
         .btn:hover {
             filter: brightness(1.06);
+            transform: translateY(-1px);
+            box-shadow: 0 5px 0 var(--accent-dark);
+        }
+
+        .btn:active {
+            transform: translateY(3px);
+            box-shadow: 0 1px 0 var(--accent-dark);
+        }
+
+        .btn svg {
+            width: 18px;
+            height: 18px;
+            flex: none;
         }
 
         .btn-ghost {
@@ -139,12 +194,26 @@
             border: 2px solid var(--line);
             background: rgba(255, 255, 255, 0.06);
             color: var(--text);
+            box-shadow: 0 4px 0 var(--hard);
+        }
+
+        .btn-ghost:hover {
+            background: rgba(255, 255, 255, 0.1);
+            box-shadow: 0 5px 0 var(--hard);
+        }
+
+        .btn-ghost:active {
+            box-shadow: 0 1px 0 var(--hard);
         }
 
         .btn-sm {
             padding: 9px 16px;
             border-radius: 10px;
             font-size: 14px;
+        }
+
+        .btn-ghost.btn-sm {
+            padding: 7px 14px;
         }
 
         .hero {
@@ -156,12 +225,73 @@
             padding-bottom: 96px;
         }
 
+        .hero-copy>* {
+            animation: rise 0.7s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+        }
+
+        .hero-copy>*:nth-child(2) {
+            animation-delay: 0.08s;
+        }
+
+        .hero-copy>*:nth-child(3) {
+            animation-delay: 0.16s;
+        }
+
+        .hero-copy>*:nth-child(4) {
+            animation-delay: 0.24s;
+        }
+
+        .hero-copy>*:nth-child(5) {
+            animation-delay: 0.32s;
+        }
+
+        @keyframes rise {
+            from {
+                opacity: 0;
+                transform: translateY(16px);
+            }
+        }
+
         h1 {
             margin: 0;
             font-size: clamp(40px, 4.9vw, 62px);
             line-height: 1.02;
             letter-spacing: -0.04em;
             font-weight: 700;
+        }
+
+        .mark {
+            position: relative;
+            z-index: 0;
+            display: inline-block;
+            padding: 0 0.12em;
+            color: var(--bg);
+        }
+
+        .mark::before {
+            content: "";
+            position: absolute;
+            inset: -0.02em -0.02em 0.04em;
+            z-index: -1;
+            border-radius: 0.16em;
+            background: var(--pink);
+            box-shadow: 0.06em 0.06em 0 var(--hard);
+            transform: rotate(-2.5deg);
+        }
+
+        .squig {
+            padding-bottom: 0.12em;
+            background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='10' viewBox='0 0 24 10'%3E%3Cpath d='M0 5 Q6 0 12 5 T24 5' fill='none' stroke='%234fd6e6' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E");
+            background-repeat: repeat-x;
+            background-position: 0 100%;
+            background-size: 24px 10px;
+            animation: wave 1.4s linear infinite;
+        }
+
+        @keyframes wave {
+            to {
+                background-position: 24px 100%;
+            }
         }
 
         .lede {
@@ -184,15 +314,520 @@
             font: 400 12px/1.7 var(--mono);
         }
 
-        .shot {
-            margin: 0;
-            padding: 20px 22px;
-            overflow-x: auto;
+        .stage {
+            position: relative;
+            padding: 10px;
+            animation: rise 0.8s cubic-bezier(0.2, 0.7, 0.2, 1) 0.15s both;
+        }
+
+        .window {
+            position: relative;
+            z-index: 1;
+            overflow: hidden;
             border: 2px solid var(--line);
             border-radius: 18px;
             background: var(--card);
+            box-shadow: 8px 8px 0 var(--hard), 0 30px 80px rgba(0, 0, 0, 0.35);
+        }
+
+        .titlebar {
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            height: 38px;
+            padding: 0 14px;
+            border-bottom: 2px solid var(--line);
+            background: var(--inset);
+        }
+
+        .titlebar i {
+            width: 11px;
+            height: 11px;
+            border-radius: 50%;
+            background: var(--pink);
+        }
+
+        .titlebar i:nth-child(2) {
+            background: var(--yellow);
+        }
+
+        .titlebar i:nth-child(3) {
+            background: var(--green);
+        }
+
+        .titlebar span {
+            flex: 1;
+            margin-right: 40px;
+            text-align: center;
+            color: var(--faint);
+            font: 400 12px var(--mono);
+        }
+
+        .ide {
+            display: grid;
+            grid-template-columns: 46px 184px minmax(0, 1fr);
+            min-height: 340px;
+        }
+
+        .activity {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 18px;
+            padding-top: 16px;
+            border-right: 2px solid var(--line);
+            background: var(--deep);
+            color: var(--faint);
+        }
+
+        .activity svg {
+            display: block;
+            width: 22px;
+            height: 22px;
+        }
+
+        .activity .on {
+            position: relative;
+            color: var(--text);
+        }
+
+        .activity .on::before {
+            content: "";
+            position: absolute;
+            top: -4px;
+            bottom: -4px;
+            left: -12px;
+            width: 2px;
+            background: var(--accent);
+        }
+
+        .side {
+            padding: 14px;
+            border-right: 2px solid var(--line);
+            background: #231f5c;
+            font-size: 13px;
+        }
+
+        .side .label {
+            margin-bottom: 12px;
+            font-size: 10px;
+        }
+
+        .jam-name {
+            margin: 0;
+            font-size: 15px;
+            font-weight: 700;
+        }
+
+        .conn {
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            margin: 2px 0 16px;
+            color: var(--muted);
+            font-size: 12px;
+        }
+
+        .dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: var(--green);
+            flex: none;
+        }
+
+        .people {
+            display: grid;
+            gap: 8px;
+            margin: 8px 0 0;
+            padding: 0;
+            list-style: none;
+        }
+
+        .person {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            min-width: 0;
+        }
+
+        .person-name {
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        .you {
+            color: var(--faint);
+            font-size: 11px;
+        }
+
+        .av {
+            display: grid;
+            place-items: center;
+            flex: none;
+            width: 24px;
+            height: 24px;
+            border-radius: 50%;
+            background: var(--c);
+            font-size: 13px;
+            line-height: 1;
+        }
+
+        .pop {
+            animation: popIn 0.45s cubic-bezier(0.34, 1.56, 0.64, 1) both;
+        }
+
+        .person.pop {
+            transform-origin: 0 50%;
+        }
+
+        @keyframes popIn {
+            from {
+                opacity: 0;
+                transform: scale(0.4);
+            }
+        }
+
+        .mini-btn {
+            margin-top: 18px;
+            padding: 7px 0;
+            border-radius: 8px;
+            background: var(--accent);
+            box-shadow: 0 3px 0 var(--accent-dark);
+            color: var(--accent-text);
+            text-align: center;
+            font-size: 12px;
+            font-weight: 700;
+        }
+
+        .editor {
+            display: flex;
+            flex-direction: column;
+            min-width: 0;
+        }
+
+        .tabs {
+            display: flex;
+            height: 34px;
+            border-bottom: 2px solid var(--line);
+            background: var(--inset);
+        }
+
+        .tab {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin-bottom: -2px;
+            padding: 0 14px;
+            border-right: 2px solid var(--line);
+            background: var(--card);
+            font: 400 12px var(--mono);
+        }
+
+        .tab b {
+            color: var(--yellow);
+            font-weight: 700;
+        }
+
+        .code {
+            display: flex;
+            gap: 14px;
+            flex: 1;
+            padding: 14px 14px 18px 0;
+            overflow: hidden;
+            font: 400 13px/21px var(--mono);
+        }
+
+        .gutter {
+            min-width: 34px;
+            margin: 0;
+            color: rgba(185, 182, 224, 0.35);
+            font: inherit;
+            text-align: right;
+            user-select: none;
+        }
+
+        .src {
+            flex: 1;
+            min-width: 0;
+            min-height: 168px;
+            margin: 0;
             color: #ece9ff;
-            font: 400 14px/1.7 var(--mono);
+            font: inherit;
+            white-space: pre;
+            transition: opacity 0.35s;
+        }
+
+        .src.fade {
+            opacity: 0;
+        }
+
+        .caret {
+            display: inline-block;
+            width: 2px;
+            height: 17px;
+            margin: 0 -1px;
+            vertical-align: -3px;
+            background: var(--accent);
+            animation: blink 1s steps(1) infinite;
+        }
+
+        .caret.busy {
+            animation: none;
+        }
+
+        @keyframes blink {
+            50% {
+                opacity: 0;
+            }
+        }
+
+        .tk-kw {
+            color: var(--pink);
+        }
+
+        .tk-str {
+            color: var(--yellow);
+        }
+
+        .tk-com {
+            color: var(--faint);
+            font-style: italic;
+        }
+
+        .tk-fn {
+            color: var(--accent);
+        }
+
+        .tk-num {
+            color: var(--orange);
+        }
+
+        .statusbar {
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            height: 28px;
+            padding: 0 12px;
+            background: var(--purple);
+            color: var(--bg);
+            font: 700 11px var(--mono);
+            white-space: nowrap;
+        }
+
+        .statusbar svg {
+            width: 14px;
+            height: 14px;
+            flex: none;
+        }
+
+        .mascot {
+            position: absolute;
+            z-index: 3;
+            width: var(--s, 64px);
+            height: calc(var(--s, 64px) * 1.28);
+            padding: 0;
+            border: 0;
+            background: none;
+            cursor: pointer;
+            transform: rotate(var(--r, 0deg));
+            animation: burst 0.6s cubic-bezier(0.34, 1.56, 0.64, 1) var(--d, 0s) both;
+            -webkit-tap-highlight-color: transparent;
+        }
+
+        @keyframes burst {
+            from {
+                opacity: 0;
+                transform: rotate(0deg) scale(0.3);
+            }
+
+            to {
+                opacity: 1;
+                transform: rotate(var(--r, 0deg)) scale(1);
+            }
+        }
+
+        .mascot .fl {
+            display: block;
+            width: 100%;
+            height: 100%;
+            animation: float var(--f, 9s) ease-in-out infinite;
+        }
+
+        @keyframes float {
+
+            0%,
+            100% {
+                transform: translate(0, 0) rotate(0deg);
+            }
+
+            50% {
+                transform: translate(var(--fx, 6px), var(--fy, -8px)) rotate(var(--fr, 4deg));
+            }
+        }
+
+        .mascot svg {
+            display: block;
+            width: 100%;
+            height: 100%;
+            overflow: visible;
+            filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.3));
+            transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1);
+        }
+
+        .mascot:hover svg {
+            transform: scale(1.1) rotate(-6deg);
+        }
+
+        .mascot.boop svg,
+        .big.boop svg {
+            animation: boop 0.45s cubic-bezier(0.34, 1.56, 0.64, 1);
+        }
+
+        @keyframes boop {
+            0% {
+                transform: scale(1);
+            }
+
+            30% {
+                transform: scale(1.25, 0.8);
+            }
+
+            60% {
+                transform: scale(0.9, 1.15);
+            }
+
+            100% {
+                transform: scale(1);
+            }
+        }
+
+        .say {
+            position: absolute;
+            top: -6px;
+            left: 50%;
+            padding: 3px 9px;
+            border-radius: 9px;
+            background: #fff;
+            color: var(--bg);
+            font: 700 12px/1.3 var(--mono);
+            white-space: nowrap;
+            pointer-events: none;
+            animation: say 1s ease-out both;
+        }
+
+        @keyframes say {
+            0% {
+                opacity: 0;
+                transform: translate(-50%, -60%) scale(0.5);
+            }
+
+            20% {
+                opacity: 1;
+                transform: translate(-50%, -100%) scale(1);
+            }
+
+            75% {
+                opacity: 1;
+            }
+
+            100% {
+                opacity: 0;
+                transform: translate(-50%, -150%) scale(1);
+            }
+        }
+
+        .hm1 {
+            --s: 66px;
+            --r: -12deg;
+            --d: 0.35s;
+            --f: 8s;
+            --fx: 5px;
+            --fy: -9px;
+            --fr: 5deg;
+            top: -34px;
+            left: -26px;
+        }
+
+        .hm2 {
+            --s: 58px;
+            --r: 10deg;
+            --d: 0.47s;
+            --f: 10s;
+            --fx: -6px;
+            --fy: -7px;
+            --fr: -6deg;
+            top: -46px;
+            right: 22%;
+        }
+
+        .hm3 {
+            --s: 60px;
+            --r: -6deg;
+            --d: 0.59s;
+            --f: 11s;
+            --fx: 7px;
+            --fy: 6px;
+            --fr: 3deg;
+            bottom: -44px;
+            left: 14%;
+        }
+
+        .hm4 {
+            --s: 64px;
+            --r: -18deg;
+            --d: 0.71s;
+            --f: 9s;
+            --fx: -5px;
+            --fy: 8px;
+            --fr: -4deg;
+            bottom: 22%;
+            right: -30px;
+        }
+
+        .tapes {
+            position: relative;
+            height: 100px;
+            margin: 8px 0 24px;
+        }
+
+        .tape {
+            position: absolute;
+            top: 50%;
+            left: -30px;
+            right: -30px;
+            overflow: hidden;
+            padding: 12px 0;
+            border-block: 2px solid rgba(26, 23, 69, 0.25);
+            box-shadow: 0 6px 0 var(--hard);
+        }
+
+        .tape-a {
+            background: var(--yellow);
+            transform: translateY(-50%);
+        }
+
+        .track {
+            display: flex;
+            width: max-content;
+            animation: scroll 38s linear infinite reverse;
+        }
+
+        .track span {
+            display: flex;
+            align-items: center;
+            gap: 20px;
+            padding-right: 20px;
+            color: var(--bg);
+            font: 700 15px var(--mono);
+            white-space: nowrap;
+        }
+
+        @keyframes scroll {
+            to {
+                transform: translateX(-50%);
+            }
         }
 
         section {
@@ -200,11 +835,30 @@
         }
 
         .sh {
+            display: flex;
+            align-items: center;
+            gap: 14px;
             margin: 0 0 10px;
             font-size: clamp(27px, 3.4vw, 36px);
             line-height: 1.1;
             letter-spacing: -0.03em;
             font-weight: 700;
+        }
+
+        .sh::after {
+            content: "";
+            flex: 1;
+            min-width: 24px;
+            height: 2px;
+            margin-left: 6px;
+            background: var(--line);
+        }
+
+        .sh svg {
+            flex: none;
+            width: 22px;
+            height: 28px;
+            transform: rotate(-8deg);
         }
 
         .sub {
@@ -213,18 +867,527 @@
             color: var(--muted);
         }
 
-        .how {
-            display: grid;
-            gap: 12px;
-            margin: 0;
-            padding-left: 22px;
-            color: var(--muted);
-        }
-
         .card {
             border: 2px solid var(--line);
             border-radius: 20px;
             background: var(--card);
+            box-shadow: 6px 6px 0 var(--hard);
+        }
+
+        .js .reveal {
+            opacity: 0;
+            transform: translateY(22px);
+            transition: opacity 0.7s ease, transform 0.7s cubic-bezier(0.2, 0.7, 0.2, 1);
+        }
+
+        .js .reveal.seen {
+            opacity: 1;
+            transform: none;
+        }
+
+        .invite {
+            display: grid;
+            grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr);
+            overflow: hidden;
+        }
+
+        .chat {
+            display: flex;
+            flex-direction: column;
+            padding: 22px;
+            border-right: 2px solid var(--line);
+        }
+
+        .chat-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            margin-bottom: 14px;
+        }
+
+        .msgs {
+            display: flex;
+            flex-direction: column;
+            justify-content: flex-end;
+            gap: 10px;
+            height: 360px;
+            overflow: hidden;
+            -webkit-mask-image: linear-gradient(transparent, #000 48px);
+            mask-image: linear-gradient(transparent, #000 48px);
+        }
+
+        .msg {
+            display: flex;
+            align-items: flex-end;
+            gap: 9px;
+            max-width: 86%;
+            animation: msgIn 0.4s cubic-bezier(0.34, 1.56, 0.64, 1) both;
+            transform-origin: 0 100%;
+        }
+
+        .msg.me {
+            align-self: flex-end;
+            flex-direction: row-reverse;
+            transform-origin: 100% 100%;
+        }
+
+        @keyframes msgIn {
+            from {
+                opacity: 0;
+                transform: translateY(10px) scale(0.85);
+            }
+        }
+
+        .msg .av {
+            width: 28px;
+            height: 28px;
+            font-size: 15px;
+        }
+
+        .bubble {
+            padding: 9px 14px;
+            border-radius: 16px 16px 16px 4px;
+            background: #34307f;
+            font-size: 15px;
+            line-height: 1.4;
+            overflow-wrap: anywhere;
+        }
+
+        .msg.me .bubble {
+            border-radius: 16px 16px 4px 16px;
+            background: var(--accent);
+            color: var(--accent-text);
+            font-weight: 500;
+        }
+
+        .who {
+            display: block;
+            margin-bottom: 1px;
+            color: var(--c);
+            font: 700 11px var(--mono);
+        }
+
+        .linkb {
+            font: 700 13px/1.4 var(--mono);
+            text-decoration: underline;
+            text-underline-offset: 3px;
+            word-break: break-all;
+        }
+
+        .typing {
+            display: flex;
+            gap: 4px;
+            padding: 13px 14px;
+        }
+
+        .typing i {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: var(--muted);
+            animation: hop 1s ease-in-out infinite;
+        }
+
+        .typing i:nth-child(2) {
+            animation-delay: 0.15s;
+        }
+
+        .typing i:nth-child(3) {
+            animation-delay: 0.3s;
+        }
+
+        @keyframes hop {
+
+            0%,
+            60%,
+            100% {
+                transform: translateY(0);
+                opacity: 0.5;
+            }
+
+            30% {
+                transform: translateY(-4px);
+                opacity: 1;
+            }
+        }
+
+        .room {
+            display: flex;
+            flex-direction: column;
+            padding: 22px;
+            background: #221e5b;
+        }
+
+        .room-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            margin-top: 12px;
+        }
+
+        .room-name {
+            margin: 0;
+            font-size: 20px;
+            letter-spacing: -0.01em;
+        }
+
+        .stack {
+            display: flex;
+        }
+
+        .stack .av {
+            margin-left: -8px;
+            border: 2px solid #221e5b;
+            width: 28px;
+            height: 28px;
+            font-size: 14px;
+        }
+
+        .stack .av:first-child {
+            margin-left: 0;
+        }
+
+        .room .people {
+            gap: 10px;
+            font-size: 15px;
+        }
+
+        .room .people .av {
+            width: 28px;
+            height: 28px;
+            font-size: 15px;
+        }
+
+        .room .conn {
+            font-size: 13px;
+            margin-bottom: 22px;
+        }
+
+        .room-status {
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            margin-top: auto;
+            padding: 8px 12px;
+            border-radius: 10px;
+            background: var(--purple);
+            color: var(--bg);
+            font: 700 11px var(--mono);
+        }
+
+        .room-status svg {
+            width: 14px;
+            height: 14px;
+            flex: none;
+        }
+
+        .room-foot {
+            display: flex;
+            flex-direction: column;
+            margin-top: auto;
+            padding-top: 26px;
+        }
+
+        .steps {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 18px;
+            margin: 26px 0 0;
+            padding: 0;
+            list-style: none;
+        }
+
+        .steps li {
+            display: flex;
+            align-items: flex-start;
+            gap: 12px;
+            color: var(--muted);
+            font-size: 15px;
+        }
+
+        .steps b {
+            flex: none;
+            padding: 3px 8px;
+            border-radius: 8px;
+            background: var(--yellow);
+            box-shadow: 0 3px 0 var(--hard);
+            color: var(--bg);
+            font: 700 12px/1.4 var(--mono);
+            transform: rotate(-4deg);
+        }
+
+        .steps li:nth-child(2) b {
+            background: var(--pink);
+            transform: rotate(3deg);
+        }
+
+        .steps li:nth-child(3) b {
+            background: var(--accent);
+        }
+
+        .sync {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) 96px minmax(0, 1fr);
+        }
+
+        .pane {
+            overflow: hidden;
+            transition: border-color 0.2s;
+        }
+
+        .pane:focus-within {
+            border-color: rgba(79, 214, 230, 0.6);
+        }
+
+        .pane-head {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 12px 16px;
+            border-bottom: 2px solid var(--line);
+            background: var(--inset);
+            font-weight: 600;
+            font-size: 15px;
+        }
+
+        .pane-head .file {
+            margin-left: auto;
+            color: var(--faint);
+            font: 400 12px var(--mono);
+        }
+
+        .pane textarea {
+            display: block;
+            width: 100%;
+            height: 240px;
+            padding: 16px 18px;
+            border: 0;
+            outline: none;
+            resize: none;
+            background: transparent;
+            color: var(--text);
+            caret-color: var(--accent);
+            font: 400 14px/1.75 var(--mono);
+        }
+
+        .link {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 14px;
+        }
+
+        .wire {
+            position: relative;
+            width: 100%;
+            height: 2px;
+            background: repeating-linear-gradient(90deg, rgba(255, 255, 255, 0.25) 0 6px, transparent 6px 12px);
+        }
+
+        .wire::after {
+            content: "";
+            position: absolute;
+            top: -4px;
+            left: 0;
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            background: var(--accent);
+            box-shadow: 0 0 12px var(--accent);
+            animation: travel 1.6s ease-in-out infinite alternate;
+        }
+
+        @keyframes travel {
+            to {
+                left: calc(100% - 10px);
+            }
+        }
+
+        .pill {
+            padding: 4px 11px;
+            border: 2px solid rgba(111, 227, 165, 0.35);
+            border-radius: 999px;
+            background: rgba(111, 227, 165, 0.12);
+            color: var(--green);
+            font: 700 11px var(--mono);
+            white-space: nowrap;
+        }
+
+        .hint .btn {
+            margin-left: 10px;
+        }
+
+        .hint {
+            margin: 18px 0 0;
+            color: var(--faint);
+            font: 400 12px var(--mono);
+            text-align: center;
+        }
+
+        .profile {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) minmax(0, 0.9fr);
+            overflow: hidden;
+        }
+
+        .controls {
+            display: grid;
+            gap: 24px;
+            align-content: start;
+            padding: 28px;
+            border-right: 2px solid var(--line);
+        }
+
+        fieldset {
+            min-width: 0;
+            margin: 0;
+            padding: 0;
+            border: 0;
+        }
+
+        legend,
+        .field>.label {
+            display: block;
+            margin-bottom: 10px;
+            padding: 0;
+        }
+
+        .input {
+            width: 100%;
+            padding: 11px 14px;
+            border: 2px solid var(--line);
+            border-radius: 12px;
+            outline: none;
+            background: rgba(255, 255, 255, 0.05);
+            color: var(--text);
+            font: 500 16px var(--sans);
+            transition: border-color 0.15s;
+        }
+
+        .input::placeholder {
+            color: var(--faint);
+        }
+
+        .input:focus {
+            border-color: var(--accent);
+        }
+
+        .swatches {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 12px;
+        }
+
+        .swatch input,
+        .emo input {
+            position: absolute;
+            opacity: 0;
+            pointer-events: none;
+        }
+
+        .swatch span {
+            display: block;
+            width: 36px;
+            height: 36px;
+            border: 3px solid transparent;
+            border-radius: 50%;
+            background: var(--c);
+            box-shadow: 0 3px 0 var(--hard);
+            cursor: pointer;
+            transition: transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1), border-color 0.15s;
+        }
+
+        .swatch span:hover {
+            transform: scale(1.08);
+        }
+
+        .swatch input:checked+span {
+            border-color: #fff;
+            transform: scale(1.14);
+        }
+
+        .swatch input:focus-visible+span,
+        .emo input:focus-visible+span {
+            outline: 2px solid var(--accent);
+            outline-offset: 3px;
+        }
+
+        .emojis {
+            display: grid;
+            grid-template-columns: repeat(8, minmax(0, 1fr));
+            gap: 7px;
+        }
+
+        .emo span {
+            display: grid;
+            place-items: center;
+            aspect-ratio: 1;
+            border: 2px solid transparent;
+            border-radius: 11px;
+            background: rgba(255, 255, 255, 0.05);
+            font-size: 21px;
+            cursor: pointer;
+            transition: transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1), background-color 0.15s, border-color 0.15s;
+        }
+
+        .emo span:hover {
+            transform: scale(1.1) rotate(-6deg);
+            background: rgba(255, 255, 255, 0.1);
+        }
+
+        .emo input:checked+span {
+            border-color: var(--accent);
+            background: rgba(79, 214, 230, 0.14);
+        }
+
+        .preview {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 24px;
+            padding: 36px 24px;
+            background: radial-gradient(circle at 50% 42%, #322d84 0%, transparent 68%);
+        }
+
+        .big {
+            width: 116px;
+            height: 148px;
+            animation: float 7s ease-in-out infinite;
+            --fx: 0px;
+            --fy: -10px;
+            --fr: -4deg;
+        }
+
+        .big svg {
+            display: block;
+            width: 100%;
+            height: 100%;
+            overflow: visible;
+            filter: drop-shadow(0 10px 16px rgba(0, 0, 0, 0.35));
+        }
+
+        .chip {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            max-width: 100%;
+            padding: 8px 18px 8px 8px;
+            border: 2px solid var(--line);
+            border-radius: 999px;
+            background: var(--deep);
+            box-shadow: 4px 4px 0 var(--hard);
+            font-weight: 600;
+        }
+
+        .chip .av {
+            width: 34px;
+            height: 34px;
+            font-size: 18px;
+            transition: background-color 0.2s;
         }
 
         .grid {
@@ -235,13 +1398,40 @@
 
         .feat {
             padding: 24px;
+            transition: transform 0.2s, box-shadow 0.2s;
         }
 
-        .emoji-ic {
-            display: block;
-            margin-bottom: 14px;
-            font-size: 30px;
-            line-height: 1;
+        .feat:hover {
+            transform: translate(-3px, -3px);
+            box-shadow: 9px 9px 0 var(--hard);
+        }
+
+        .ic {
+            display: grid;
+            place-items: center;
+            width: 44px;
+            height: 44px;
+            margin-bottom: 18px;
+            border-radius: 12px;
+            background: var(--c);
+            box-shadow: 0 4px 0 var(--hard);
+            color: var(--bg);
+            transform: rotate(-5deg);
+            transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
+        }
+
+        .feat:hover .ic {
+            transform: rotate(6deg) scale(1.08);
+        }
+
+        .ic svg {
+            width: 22px;
+            height: 22px;
+            fill: none;
+            stroke: currentColor;
+            stroke-width: 2.2;
+            stroke-linecap: round;
+            stroke-linejoin: round;
         }
 
         .feat h3 {
@@ -256,14 +1446,216 @@
             font-size: 15px;
         }
 
-        .install {
-            display: inline-block;
+        code {
+            padding: 1px 6px;
+            border-radius: 6px;
+            background: rgba(255, 255, 255, 0.08);
+            color: var(--text);
+            font: 400 0.84em var(--mono);
+        }
+
+        .faq {
+            display: grid;
+            gap: 12px;
+            max-width: 840px;
+            margin: 0 auto;
+        }
+
+        details {
+            border: 2px solid var(--line);
+            border-radius: 16px;
+            background: var(--card);
+            box-shadow: 4px 4px 0 var(--hard);
+            transition: border-color 0.2s;
+        }
+
+        details.is-open {
+            border-color: rgba(255, 111, 160, 0.45);
+        }
+
+        summary {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            padding: 18px 22px;
+            list-style: none;
+            cursor: pointer;
+            font-size: 17px;
+            font-weight: 600;
+        }
+
+        summary::-webkit-details-marker {
+            display: none;
+        }
+
+        .pm {
+            display: grid;
+            place-items: center;
+            flex: none;
+            width: 28px;
+            height: 28px;
+            border-radius: 8px;
+            background: rgba(255, 255, 255, 0.08);
+            font: 700 17px/1 var(--mono);
+            transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), background-color 0.2s, color 0.2s;
+        }
+
+        details.is-open .pm {
+            background: var(--pink);
+            color: var(--bg);
+            transform: rotate(45deg);
+        }
+
+        details.anim {
+            overflow: hidden;
+        }
+
+        details p {
             margin: 0;
-            padding: 14px 20px;
+            padding: 0 22px 20px;
+            color: var(--muted);
+        }
+
+        .finale {
+            position: relative;
+            display: grid;
+            place-items: center;
+            padding: 120px 0;
+        }
+
+        .finale .card {
+            position: relative;
+            z-index: 1;
+            width: 100%;
+            max-width: 520px;
+            padding: 42px 32px 36px;
+            text-align: center;
+        }
+
+        .finale h2 {
+            margin: 0 0 10px;
+            font-size: clamp(32px, 4.6vw, 46px);
+            line-height: 1.05;
+            letter-spacing: -0.035em;
+        }
+
+        .finale p {
+            margin: 0 0 28px;
+            color: var(--muted);
+        }
+
+        .finale .btn {
+            width: 100%;
+        }
+
+        .copy {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            width: 100%;
+            margin-top: 22px;
+            padding: 9px 9px 9px 16px;
             border: 2px dashed rgba(169, 139, 255, 0.6);
             border-radius: 12px;
             background: rgba(255, 255, 255, 0.05);
-            font: 700 15px var(--mono);
+            color: var(--text);
+            font: 700 13px var(--mono);
+            text-align: left;
+            cursor: pointer;
+            transition: background-color 0.15s;
+        }
+
+        .copy:hover {
+            background: rgba(255, 255, 255, 0.09);
+        }
+
+        .copy-text {
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        .copy-tag {
+            flex: none;
+            padding: 4px 10px;
+            border-radius: 8px;
+            background: var(--purple);
+            color: var(--bg);
+            font-size: 11px;
+            transition: background-color 0.2s;
+        }
+
+        .copy.ok .copy-tag {
+            background: var(--green);
+        }
+
+        .copy-note {
+            display: block;
+            margin-top: 10px;
+            color: var(--faint);
+            font: 400 12px var(--mono);
+        }
+
+        .finale:not(.go) .mascot {
+            opacity: 0;
+            animation: none;
+        }
+
+        .fm1 {
+            --r: 16deg;
+            --d: 0.05s;
+            --f: 9s;
+            top: 50px;
+            left: calc(50% - 370px);
+        }
+
+        .fm2 {
+            --s: 56px;
+            --r: 26deg;
+            --d: 0.12s;
+            --f: 11s;
+            --fx: -6px;
+            top: 44%;
+            left: calc(50% - 420px);
+        }
+
+        .fm3 {
+            --s: 60px;
+            --r: 6deg;
+            --d: 0.19s;
+            --f: 8s;
+            bottom: 44px;
+            left: calc(50% - 350px);
+        }
+
+        .fm4 {
+            --s: 60px;
+            --r: -14deg;
+            --d: 0.08s;
+            --f: 10s;
+            top: 40px;
+            right: calc(50% - 365px);
+        }
+
+        .fm5 {
+            --r: -26deg;
+            --d: 0.15s;
+            --f: 12s;
+            --fx: 6px;
+            top: 42%;
+            right: calc(50% - 425px);
+        }
+
+        .fm6 {
+            --s: 58px;
+            --r: -6deg;
+            --d: 0.22s;
+            --f: 9s;
+            bottom: 50px;
+            right: calc(50% - 350px);
         }
 
         footer {
@@ -296,6 +1688,22 @@
             color: var(--pink);
         }
 
+        .foot-links {
+            display: flex;
+            gap: 20px;
+        }
+
+        .foot-links a {
+            color: var(--muted);
+            text-decoration: none;
+        }
+
+        .foot-links a:hover {
+            color: var(--text);
+            text-decoration: underline;
+            text-underline-offset: 3px;
+        }
+
         @media (max-width: 960px) {
             .hero {
                 grid-template-columns: minmax(0, 1fr);
@@ -308,6 +1716,10 @@
                 max-width: 560px;
             }
 
+            .ide {
+                grid-template-columns: 46px 156px minmax(0, 1fr);
+            }
+
             .grid {
                 grid-template-columns: repeat(2, minmax(0, 1fr));
             }
@@ -316,6 +1728,89 @@
         @media (max-width: 760px) {
             .nav-links a:not(.btn) {
                 display: none;
+            }
+
+            .invite,
+            .profile {
+                grid-template-columns: minmax(0, 1fr);
+            }
+
+            .chat,
+            .controls {
+                border-right: 0;
+                border-bottom: 2px solid var(--line);
+            }
+
+            .msgs {
+                height: 400px;
+            }
+
+            .steps {
+                grid-template-columns: minmax(0, 1fr);
+                gap: 14px;
+            }
+
+            .sync {
+                grid-template-columns: minmax(0, 1fr);
+            }
+
+            .link {
+                padding: 16px 0;
+            }
+
+            .wire {
+                display: none;
+            }
+
+            .pane textarea {
+                height: 200px;
+            }
+
+            .finale {
+                padding: 130px 0;
+            }
+
+            .mascot.fm1,
+            .mascot.fm2,
+            .mascot.fm3,
+            .mascot.fm4,
+            .mascot.fm5,
+            .mascot.fm6 {
+                --s: 52px;
+                top: auto;
+                right: auto;
+                bottom: auto;
+                left: auto;
+            }
+
+            .mascot.fm1 {
+                top: 22px;
+                left: 6%;
+            }
+
+            .mascot.fm2 {
+                top: 8px;
+                left: calc(50% - 26px);
+            }
+
+            .mascot.fm3 {
+                bottom: 22px;
+                left: 8%;
+            }
+
+            .mascot.fm4 {
+                top: 24px;
+                right: 6%;
+            }
+
+            .mascot.fm5 {
+                bottom: 8px;
+                left: calc(50% - 26px);
+            }
+
+            .mascot.fm6 {
+                bottom: 24px;
+                right: 8%;
             }
         }
 
@@ -328,8 +1823,77 @@
                 font-size: 17px;
             }
 
+            .ide {
+                grid-template-columns: minmax(0, 1fr);
+                min-height: 0;
+            }
+
+            .activity,
+            .side {
+                display: none;
+            }
+
+            .code {
+                gap: 10px;
+                font-size: 12px;
+                line-height: 19px;
+            }
+
+            .gutter {
+                min-width: 24px;
+            }
+
+            .src {
+                min-height: 152px;
+            }
+
+            .caret {
+                height: 15px;
+            }
+
             .grid {
                 grid-template-columns: minmax(0, 1fr);
+            }
+
+            .emojis {
+                gap: 5px;
+            }
+
+            .emo span {
+                border-radius: 9px;
+                font-size: 18px;
+            }
+
+            .hm1,
+            .hm4 {
+                --s: 52px;
+            }
+
+            .hm2,
+            .hm3 {
+                --s: 46px;
+            }
+
+            .hm2 {
+                top: -36px;
+            }
+
+            .hm3 {
+                bottom: -34px;
+            }
+
+            .chat,
+            .room,
+            .controls {
+                padding: 18px;
+            }
+
+            .finale .card {
+                padding: 34px 22px 28px;
+            }
+
+            .copy {
+                font-size: 11px;
             }
 
             footer .wrap {
@@ -337,21 +1901,50 @@
                 align-items: flex-start;
             }
         }
+
+        @media (prefers-reduced-motion: reduce) {
+
+            *,
+            *::before,
+            *::after {
+                animation-duration: 0.001ms !important;
+                animation-delay: 0s !important;
+                animation-iteration-count: 1 !important;
+                transition-duration: 0.001ms !important;
+            }
+
+            html {
+                scroll-behavior: auto;
+            }
+        }
     </style>
 </head>
 
 <body>
+    <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+        <defs>
+            <path id="jcur" d="M0 0L0 18L4.5 14L7.5 20.5L10.5 19.2L7.6 13L13 13Z" />
+            <symbol id="tower" viewBox="0 0 24 24">
+                <circle cx="12" cy="12" r="2" fill="currentColor" />
+                <path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+            </symbol>
+            <symbol id="arrow" viewBox="0 0 50 64">
+                <path d="M6 4 L6 52 L18 41 L27 60 L36 56 L27 37 L44 37 Z" stroke="#fff" stroke-width="5" stroke-linejoin="round" />
+            </symbol>
+        </defs>
+    </svg>
+
     <nav class="nav" id="nav">
         <div class="wrap">
-            <a href="#top" class="brand">
+            <a class="brand" href="#top" aria-label="Jamboree home">
                 <img src="icon.png" alt="" width="34" height="34">
                 <span>jamboree</span>
             </a>
             <div class="nav-links">
-                <a href="#how">how it works</a>
-                <a href="#features">features</a>
-                <a class="btn btn-sm" href="https://marketplace.visualstudio.com/items?itemName=rip-super.jamboree" target="_blank" rel="noopener">get
-                    jamboree</a>
+                <a href="#invite">how it works</a>
+                <a href="#polite">the details</a>
+                <a href="#faq">faq</a>
+                <a class="btn btn-sm" href="https://marketplace.visualstudio.com/items?itemName=rip-super.jamboree" target="_blank" rel="noopener">get jamboree</a>
             </div>
         </div>
     </nav>
@@ -359,77 +1952,831 @@
     <main id="top">
         <div class="wrap hero">
             <div class="hero-copy">
-                <h1>code together, have fun</h1>
-                <p class="lede">jamboree is a vs code extension for you &amp; your friends. it turns any folder into a jam: send your friends a link
-                    and everyone edits the same files, live, right inside vs code.</p>
+                <h1>code with <span class="mark">chaos</span><br>and <span class="squig">friends</span></h1>
+                <p class="lede">jamboree is a vs code extension for you &amp; your friends. it turns any folder into a jam: send your friends a link and everyone edits the same files, live, right inside vs code.</p>
                 <div class="cta-row">
-                    <a class="btn" href="https://marketplace.visualstudio.com/items?itemName=rip-super.jamboree" target="_blank"
-                        rel="noopener">install</a>
-                    <a class="btn btn-ghost" href="https://github.com/rip-super/jamboree" target="_blank" rel="noopener">github</a>
+                    <a class="btn" href="https://marketplace.visualstudio.com/items?itemName=rip-super.jamboree" target="_blank" rel="noopener">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M12 4v11M7 10l5 5 5-5M5 20h14" />
+                        </svg>
+                        add to vs code
+                    </a>
+                    <a class="btn btn-ghost" href="#invite">see how it works</a>
                 </div>
-                <p class="fine">no account needed - invite links open in vs code, insiders &amp; cursor</p>
+                <p class="fine">no account needed &middot; invite links open in vs code, insiders &amp; cursor</p>
             </div>
 
-            <pre class="shot"># lunch roulette
-crew = ["adam", "priya", "sam", "elena"]
+            <div class="stage">
+                <button class="mascot hm1" type="button" data-color="#ffc94d" data-face="happy" data-mirror="1" aria-label="Boop the yellow cursor"></button>
+                <button class="mascot hm2" type="button" data-color="#ff6fa0" data-face="angry" aria-label="Boop the pink cursor"></button>
+                <button class="mascot hm3" type="button" data-color="#4fd6e6" data-face="sleepy" data-mirror="1" aria-label="Boop the blue cursor"></button>
+                <button class="mascot hm4" type="button" data-color="#a98bff" data-face="cool" aria-label="Boop the purple cursor"></button>
 
-def pick(places):
-    if "salad bar" in places:
-        return "fine, just once"
-    return random.choice(places)</pre>
+                <div class="window" id="heroWindow" role="img" aria-label="A VS Code window in a jam called lunch-roulette. Friends join and the file fills in as they type.">
+                    <div class="titlebar" aria-hidden="true"><i></i><i></i><i></i><span>lunch-roulette</span></div>
+                    <div class="ide" aria-hidden="true">
+                        <div class="activity">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
+                                <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+                                <path d="M14 3v5h5" />
+                            </svg>
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                                <circle cx="11" cy="11" r="6" />
+                                <path d="M20 20l-4.5-4.5" />
+                            </svg>
+                            <span class="on">
+                                <svg viewBox="17.5 15.5 93 93" fill="none" stroke="currentColor" stroke-linejoin="round">
+                                    <use href="#jcur" transform="translate(58 18) scale(-2.6 2.6)" stroke-width="2.3" />
+                                    <use href="#jcur" transform="translate(70 18) scale(2.6)" stroke-width="2.3" />
+                                    <use href="#jcur" transform="translate(91 108) matrix(0 -2.5 -2.5 0 0 0)" stroke-width="2.4" />
+                                </svg>
+                            </span>
+                        </div>
+                        <div class="side">
+                            <div class="label">jamboree</div>
+                            <p class="jam-name">lunch-roulette</p>
+                            <p class="conn"><span class="dot"></span>connected &middot; 12m</p>
+                            <div class="label">online <span class="hero-count">2</span></div>
+                            <ul class="people">
+                                <li class="person"><span class="av" style="--c:#ffc94d">🦊</span><span class="person-name">adam</span><span class="you">you</span></li>
+                                <li class="person"><span class="av" style="--c:#6fe3a5">🐸</span><span class="person-name">priya</span></li>
+                                <li class="person" id="heroThird" hidden><span class="av" style="--c:#ff6fa0">🦄</span><span class="person-name">sam</span></li>
+                                <li class="person" id="heroFourth" hidden><span class="av" style="--c:#a98bff">🍩</span><span class="person-name">elena</span></li>
+                            </ul>
+                            <div class="mini-btn">Copy invite link</div>
+                        </div>
+                        <div class="editor">
+                            <div class="tabs"><span class="tab">roulette.py <b>&bull;</b></span></div>
+                            <div class="code">
+                                <pre class="gutter" id="gutter">1</pre>
+                                <pre class="src" id="src"></pre>
+                            </div>
+                            <div class="statusbar">
+                                <svg>
+                                    <use href="#tower" />
+                                </svg>
+                                lunch-roulette &middot; <span class="hero-count">2</span> online &middot; 12m
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="tapes" aria-hidden="true">
+            <div class="tape tape-a">
+                <div class="track">
+                    <span>hackathons ✦ side projects ✦ game jams ✦ group homework ✦ 2am bug hunts ✦ teaching a friend to code ✦ hackathons ✦ side projects ✦ game jams ✦ group homework ✦ 2am bug hunts ✦ teaching a friend to code ✦</span>
+                    <span>hackathons ✦ side projects ✦ game jams ✦ group homework ✦ 2am bug hunts ✦ teaching a friend to code ✦ hackathons ✦ side projects ✦ game jams ✦ group homework ✦ 2am bug hunts ✦ teaching a friend to code ✦</span>
+                </div>
+            </div>
+        </div>
+
+        <section id="invite">
+            <div class="wrap">
+                <div class="reveal">
+                    <h2 class="sh"><svg fill="#ffc94d" aria-hidden="true">
+                            <use href="#arrow" />
+                        </svg>send a link. that's the setup.</h2>
+                    <p class="sub">make a jam from any folder, drop the link in the group chat, and watch the crew roll in. no ports, no config, no "can you see my screen?"</p>
+                </div>
+
+                <div class="card invite reveal" id="inviteCard">
+                    <div class="chat">
+                        <div class="chat-head">
+                            <span class="label">the group chat</span>
+                            <button class="btn btn-ghost btn-sm" type="button" id="replay">↻ replay</button>
+                        </div>
+                        <div class="msgs" id="msgs" aria-live="polite"></div>
+                    </div>
+                    <div class="room">
+                        <span class="label">jamboree</span>
+                        <div class="room-head">
+                            <h3 class="room-name">lunch-roulette</h3>
+                            <div class="stack" id="stack"></div>
+                        </div>
+                        <p class="conn"><span class="dot"></span>connected</p>
+                        <span class="label">online <span class="room-count">1</span></span>
+                        <ul class="people" id="roomList"></ul>
+                        <div class="room-foot">
+                            <div class="room-status">
+                                <svg>
+                                    <use href="#tower" />
+                                </svg>
+                                <span>lunch-roulette &middot; <span class="room-count">1</span> online</span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <ol class="steps reveal">
+                    <li><b>01</b><span>create a jam from any folder you've got open</span></li>
+                    <li><b>02</b><span>send the invite link, or just the short code</span></li>
+                    <li><b>03</b><span>they click it, vs code opens, they pick a folder. that's it</span></li>
+                </ol>
+            </div>
+        </section>
+
+        <section id="sync">
+            <div class="wrap">
+                <div class="reveal">
+                    <h2 class="sh"><svg fill="#4fd6e6" aria-hidden="true">
+                            <use href="#arrow" />
+                        </svg>everyone types at once</h2>
+                    <p class="sub">edits sync letter by letter as people type, so nobody waits on anybody. go on, type in either laptop.</p>
+                </div>
+
+                <div class="sync reveal" id="syncBox">
+                    <div class="card pane">
+                        <div class="pane-head"><span class="av" style="--c:#ffc94d">🦊</span>adam's laptop<span class="file">snacks.md</span></div>
+                        <textarea id="padA" spellcheck="false" aria-label="Adam's copy of snacks.md">## friday snacks
+- chips
+- the good salsa
+</textarea>
+                    </div>
+                    <div class="link" aria-hidden="true">
+                        <span class="pill" id="pill">synced ✓</span>
+                        <div class="wire"></div>
+                    </div>
+                    <div class="card pane">
+                        <div class="pane-head"><span class="av" style="--c:#6fe3a5">🐸</span>priya's laptop<span class="file">snacks.md</span></div>
+                        <textarea id="padB" spellcheck="false" aria-label="Priya's copy of snacks.md">## friday snacks
+- chips
+- the good salsa
+</textarea>
+                    </div>
+                </div>
+                <p class="hint reveal">both are the same file. type in one and watch the other. <button class="btn btn-ghost btn-sm" type="button" id="syncReplay">↻ replay</button></p>
+            </div>
+        </section>
+
+        <section id="you">
+            <div class="wrap">
+                <div class="reveal">
+                    <h2 class="sh"><svg fill="#ff6fa0" aria-hidden="true">
+                            <use href="#arrow" />
+                        </svg>show up as yourself</h2>
+                    <p class="sub">pick a name, a color and an emoji, or use your own picture. you start as a guest. sign in with github whenever you want your profile and jams to follow you to another computer.</p>
+                </div>
+
+                <div class="card profile reveal">
+                    <form class="controls" id="profileForm" autocomplete="off">
+                        <label class="field">
+                            <span class="label">name</span>
+                            <input class="input" id="pIn" type="text" maxlength="32" placeholder="Guest" spellcheck="false">
+                        </label>
+                        <fieldset>
+                            <legend class="label">color</legend>
+                            <div class="swatches">
+                                <label class="swatch" style="--c:#ffc94d"><input type="radio" name="pc" value="#ffc94d" aria-label="Yellow"><span></span></label>
+                                <label class="swatch" style="--c:#ff6fa0"><input type="radio" name="pc" value="#ff6fa0" aria-label="Pink"><span></span></label>
+                                <label class="swatch" style="--c:#4fd6e6"><input type="radio" name="pc" value="#4fd6e6" aria-label="Blue" checked><span></span></label>
+                                <label class="swatch" style="--c:#a98bff"><input type="radio" name="pc" value="#a98bff" aria-label="Purple"><span></span></label>
+                                <label class="swatch" style="--c:#6fe3a5"><input type="radio" name="pc" value="#6fe3a5" aria-label="Green"><span></span></label>
+                                <label class="swatch" style="--c:#ff9a57"><input type="radio" name="pc" value="#ff9a57" aria-label="Orange"><span></span></label>
+                            </div>
+                        </fieldset>
+                        <fieldset>
+                            <legend class="label">emoji</legend>
+                            <div class="emojis">
+                                <label class="emo"><input type="radio" name="pe" value="🦊" aria-label="Fox"><span>🦊</span></label>
+                                <label class="emo"><input type="radio" name="pe" value="🐸" aria-label="Frog"><span>🐸</span></label>
+                                <label class="emo"><input type="radio" name="pe" value="🐙" aria-label="Octopus" checked><span>🐙</span></label>
+                                <label class="emo"><input type="radio" name="pe" value="🦉" aria-label="Owl"><span>🦉</span></label>
+                                <label class="emo"><input type="radio" name="pe" value="🐢" aria-label="Turtle"><span>🐢</span></label>
+                                <label class="emo"><input type="radio" name="pe" value="🐝" aria-label="Bee"><span>🐝</span></label>
+                                <label class="emo"><input type="radio" name="pe" value="🦄" aria-label="Unicorn"><span>🦄</span></label>
+                                <label class="emo"><input type="radio" name="pe" value="🐧" aria-label="Penguin"><span>🐧</span></label>
+                                <label class="emo"><input type="radio" name="pe" value="🦖" aria-label="Dinosaur"><span>🦖</span></label>
+                                <label class="emo"><input type="radio" name="pe" value="🐼" aria-label="Panda"><span>🐼</span></label>
+                                <label class="emo"><input type="radio" name="pe" value="🍄" aria-label="Mushroom"><span>🍄</span></label>
+                                <label class="emo"><input type="radio" name="pe" value="🌻" aria-label="Sunflower"><span>🌻</span></label>
+                                <label class="emo"><input type="radio" name="pe" value="🍩" aria-label="Donut"><span>🍩</span></label>
+                                <label class="emo"><input type="radio" name="pe" value="🌮" aria-label="Taco"><span>🌮</span></label>
+                                <label class="emo"><input type="radio" name="pe" value="🚀" aria-label="Rocket"><span>🚀</span></label>
+                                <label class="emo"><input type="radio" name="pe" value="🪐" aria-label="Planet"><span>🪐</span></label>
+                            </div>
+                        </fieldset>
+                        <div><button class="btn btn-ghost btn-sm" type="button" id="dice">🎲 surprise me</button></div>
+                    </form>
+                    <div class="preview" aria-live="polite">
+                        <div class="big" id="pMascot" aria-hidden="true"></div>
+                        <div class="chip"><span class="av" id="pAv" style="--c:#4fd6e6">🐙</span><span class="person-name" id="pName">Guest</span><span class="you">you</span></div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section id="polite">
+            <div class="wrap">
+                <div class="reveal">
+                    <h2 class="sh"><svg fill="#6fe3a5" aria-hidden="true">
+                            <use href="#arrow" />
+                        </svg>polite about your stuff</h2>
+                    <p class="sub">chaos in the code, never in your files.</p>
+                </div>
+
+                <div class="grid reveal">
+                    <article class="card feat">
+                        <div class="ic" style="--c:#ffc94d"><svg viewBox="0 0 24 24" aria-hidden="true">
+                                <rect x="5" y="11" width="14" height="10" rx="2" />
+                                <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                            </svg></div>
+                        <h3>secrets stay home</h3>
+                        <p><code>.env</code> files, <code>node_modules</code>, <code>.git</code>, <code>.vscode</code> and anything in your <code>.gitignore</code> never leave your computer.</p>
+                    </article>
+                    <article class="card feat">
+                        <div class="ic" style="--c:#ff6fa0"><svg viewBox="0 0 24 24" aria-hidden="true">
+                                <path d="M5 12.55a11 11 0 0 1 14.08 0M8.53 16.11a6 6 0 0 1 6.95 0M12 20h.01M3 3l18 18" />
+                            </svg></div>
+                        <h3>wifi died? keep typing</h3>
+                        <p>edits you make offline sync up when you reconnect. if a file changed on both sides, your version gets saved to <code>.jamboree/conflicts</code>.</p>
+                    </article>
+                    <article class="card feat">
+                        <div class="ic" style="--c:#a98bff"><svg viewBox="0 0 24 24" aria-hidden="true">
+                                <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" />
+                            </svg></div>
+                        <h3>format on save naps</h3>
+                        <p>it's paused while you're in a jam, so it can't rewrite what a friend is halfway through typing. it wakes up when you leave.</p>
+                    </article>
+                    <article class="card feat">
+                        <div class="ic" style="--c:#4fd6e6"><svg viewBox="0 0 24 24" aria-hidden="true">
+                                <rect x="3" y="3" width="18" height="18" rx="2" />
+                                <circle cx="8.5" cy="8.5" r="1.5" />
+                                <path d="M21 15l-5-5L5 21" />
+                            </svg></div>
+                        <h3>images &amp; lockfiles too</h3>
+                        <p>text syncs as you type. images, lockfiles and big generated files sync as whole files, so nothing gets mangled.</p>
+                    </article>
+                    <article class="card feat">
+                        <div class="ic" style="--c:#6fe3a5"><svg viewBox="0 0 24 24" aria-hidden="true">
+                                <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9" />
+                            </svg></div>
+                        <h3>leave whenever</h3>
+                        <p>your files stay right where they are, they just stop syncing. the jam stays in your list for next time.</p>
+                    </article>
+                    <article class="card feat">
+                        <div class="ic" style="--c:#ff9a57"><svg viewBox="0 0 24 24" aria-hidden="true">
+                                <circle cx="12" cy="8" r="4" />
+                                <path d="M4 21a8 8 0 0 1 16 0" />
+                            </svg></div>
+                        <h3>guest or github</h3>
+                        <p>no sign-up to start. sign in with github and your profile and jams come with you to any computer.</p>
+                    </article>
+                </div>
+            </div>
+        </section>
+
+        <section id="faq">
+            <div class="wrap">
+                <div class="reveal">
+                    <h2 class="sh"><svg fill="#ff9a57" aria-hidden="true">
+                            <use href="#arrow" />
+                        </svg>questions from the group chat</h2>
+                    <p class="sub">the stuff people ask right before they click the link.</p>
+                </div>
+
+                <div class="faq reveal">
+                    <details>
+                        <summary>do my friends need jamboree too?<span class="pm" aria-hidden="true">+</span></summary>
+                        <p>yep, everyone in the jam needs the extension. once they have it, your invite link opens vs code and drops them straight in.</p>
+                    </details>
+                    <details>
+                        <summary>do i need an account?<span class="pm" aria-hidden="true">+</span></summary>
+                        <p>nope. you start as a guest with a name, color and emoji. signing in with github is optional. it just keeps your profile and jams with you on every computer.</p>
+                    </details>
+                    <details>
+                        <summary>what never gets shared?<span class="pm" aria-hidden="true">+</span></summary>
+                        <p><code>.env</code> files, <code>node_modules</code>, <code>.git</code> and <code>.vscode</code> always stay on your machine, plus anything your <code>.gitignore</code> covers. want to keep more at home? list it under <code>"local"</code> in a <code>jam.json</code>.</p>
+                    </details>
+                    <details>
+                        <summary>who can join my jam?<span class="pm" aria-hidden="true">+</span></summary>
+                        <p>anyone with the link or the invite code can join and edit, so keep it in the group chat.</p>
+                    </details>
+                    <details>
+                        <summary>i use cursor or vs code insiders. does that work?<span class="pm" aria-hidden="true">+</span></summary>
+                        <p>invite links come with buttons for vs code insiders and cursor too, and you can always paste the invite code straight into the jamboree sidebar.</p>
+                    </details>
+                </div>
+            </div>
+        </section>
+
+        <div class="wrap">
+            <div class="finale" id="finale">
+                <button class="mascot fm1" type="button" data-color="#ffc94d" data-face="love" data-mirror="1" aria-label="Boop the yellow cursor"></button>
+                <button class="mascot fm2" type="button" data-color="#6fe3a5" data-face="surprised" data-mirror="1" aria-label="Boop the green cursor"></button>
+                <button class="mascot fm3" type="button" data-color="#4fd6e6" data-face="wink" data-mirror="1" aria-label="Boop the blue cursor"></button>
+                <button class="mascot fm4" type="button" data-color="#ff6fa0" data-face="silly" aria-label="Boop the pink cursor"></button>
+                <button class="mascot fm5" type="button" data-color="#a98bff" data-face="happy" aria-label="Boop the purple cursor"></button>
+                <button class="mascot fm6" type="button" data-color="#ff9a57" data-face="sleepy" aria-label="Boop the orange cursor"></button>
+
+                <div class="card reveal">
+                    <h2>round up the crew</h2>
+                    <p>install jamboree, start a jam, send the link. the chaos takes care of itself.</p>
+                    <a class="btn" href="https://marketplace.visualstudio.com/items?itemName=rip-super.jamboree" target="_blank" rel="noopener">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M12 4v11M7 10l5 5 5-5M5 20h14" />
+                        </svg>
+                        add to vs code
+                    </a>
+                    <button class="copy" type="button" id="copy"><span class="copy-text">ext install rip-super.jamboree</span><span class="copy-tag" id="copyTag">copy</span></button>
+                    <span class="copy-note">or paste that into vs code's quick open</span>
+                </div>
+            </div>
         </div>
     </main>
-
-    <section id="install">
-        <div class="wrap">
-            <h2 class="sh">install</h2>
-            <p class="sub">paste this into vs code's quick open, or grab it from the marketplace.</p>
-            <pre class="install">ext install rip-super.jamboree</pre>
-        </div>
-    </section>
-
-    <section id="how">
-        <div class="wrap">
-            <h2 class="sh">how it works</h2>
-            <p class="sub">make a jam from any folder and send your friends the link.</p>
-            <ol class="how">
-                <li>create a jam from any folder you've got open</li>
-                <li>send the invite link, or just the short code</li>
-                <li>they click it, vs code opens, they pick a folder. that's it</li>
-            </ol>
-        </div>
-    </section>
-
-    <section id="features">
-        <div class="wrap">
-            <h2 class="sh">features</h2>
-            <p class="sub">the short version.</p>
-            <div class="grid">
-                <article class="card feat">
-                    <span class="emoji-ic" aria-hidden="true">⌨️</span>
-                    <h3>live editing</h3>
-                    <p>edits sync letter by letter as people type, right inside vs code.</p>
-                </article>
-                <article class="card feat">
-                    <span class="emoji-ic" aria-hidden="true">🔗</span>
-                    <h3>invite links</h3>
-                    <p>send a link and it opens straight in vs code. no ports, no config.</p>
-                </article>
-                <article class="card feat">
-                    <span class="emoji-ic" aria-hidden="true">👻</span>
-                    <h3>no account needed</h3>
-                    <p>start as a guest. sign in with github whenever you want your jams on another computer.</p>
-                </article>
-            </div>
-        </div>
-    </section>
 
     <footer>
         <div class="wrap">
             <a class="brand" href="#top"><img src="icon.png" alt="" width="26" height="26"><span>jamboree</span></a>
             <span>made with <span class="heart">&lt;3</span> for you &amp; your friends</span>
+            <div class="foot-links">
+                <a href="https://marketplace.visualstudio.com/items?itemName=rip-super.jamboree" target="_blank" rel="noopener">marketplace</a>
+                <a href="https://github.com/rip-super/jamboree" target="_blank" rel="noopener">github</a>
+            </div>
         </div>
     </footer>
+
+    <script>
+        (function () {
+            var reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+            var $ = function (s) { return document.querySelector(s); };
+            var sleep = function (ms) { return new Promise(function (r) { setTimeout(r, reduce ? 0 : ms); }); };
+            var pick = function (list, not) {
+                var x;
+                do { x = list[Math.floor(Math.random() * list.length)]; } while (list.length > 1 && x === not);
+                return x;
+            };
+
+            var N = "#262262";
+            var BODY = "M6 4 L6 52 L18 41 L27 60 L36 56 L27 37 L44 37 Z";
+            var line = 'fill="none" stroke="' + N + '" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"';
+            var dot = function (x, y, r) { return '<circle cx="' + x + '" cy="' + y + '" r="' + r + '" fill="' + N + '"/>'; };
+            var heart = "M0 1.6 L-2.4 -0.6 A1.3 1.3 0 0 1 0 -1.6 A1.3 1.3 0 0 1 2.4 -0.6 Z";
+            var z = function (x, y, size) { return '<text x="' + x + '" y="' + y + '" font-size="' + size + '" font-weight="800" font-family="system-ui, sans-serif" fill="#fff">z</text>'; };
+
+            var FACES = {
+                happy: '<path d="M11 28 l2.5 -2.5 l2.5 2.5 M19 28 l2.5 -2.5 l2.5 2.5" ' + line + '/><path d="M14 31 h8 a4 4 0 0 1 -8 0 z" fill="' + N + '"/>',
+                angry: '<path d="M11 24.5 l5 2.5 M25 24.5 l-5 2.5" ' + line + '/>' + dot(14, 29.5, 1.6) + dot(22, 29.5, 1.6) + '<ellipse cx="18" cy="34.5" rx="1.8" ry="2.2" fill="' + N + '"/>',
+                sleepy: '<path d="M11 28 q2.5 2.5 5 0 M19 28 q2.5 2.5 5 0 M15.5 32.5 q2.5 2 5 0" ' + line + '/>',
+                surprised: '<path d="M11.5 24 q2.5 -1.5 5 0 M19.5 24 q2.5 -1.5 5 0" ' + line + '/>' + dot(14, 28, 1.9) + dot(22, 28, 1.9) + '<ellipse cx="18" cy="34" rx="2.2" ry="2.8" fill="' + N + '"/>',
+                love: '<path d="' + heart + '" transform="translate(13.5 28) scale(1.15)" fill="' + N + '"/><path d="' + heart + '" transform="translate(22.5 28) scale(1.15)" fill="' + N + '"/><path d="M14.5 31.5 q3.5 3 7 0" ' + line + '/>',
+                wink: '<path d="M11 28 q2.5 -2 5 0" ' + line + '/>' + dot(22, 27.5, 1.7) + '<path d="M14.5 32 q3.5 2.5 7 -0.5" ' + line + '/>',
+                cool: '<path d="M9.5 26.5 h17" ' + line + '/><rect x="10" y="26" width="7" height="4.5" rx="1.8" fill="' + N + '"/><rect x="19" y="26" width="7" height="4.5" rx="1.8" fill="' + N + '"/><path d="M15.5 33.5 q2.5 1.8 5 0" ' + line + '/>',
+                silly: dot(14, 28, 1.6) + dot(22, 28, 1.6) + '<path d="M17 32 v2.2 a1.6 1.6 0 0 0 3.2 0 v-2.2 z" fill="#ff4d6d" stroke="' + N + '" stroke-width="1.2" stroke-linejoin="round"/><path d="M14 32 h8" ' + line + '/>',
+            };
+            var ORDER = ["happy", "wink", "love", "surprised", "silly", "cool", "angry", "sleepy"];
+            var SAYS = ["hi!", "boop", "hehe", "again!", "oi", "wheee", "rude", "jam?", "hey!!"];
+
+            function mascot(color, face, mirror) {
+                var art = '<path d="' + BODY + '" fill="' + color + '" stroke="#fff" stroke-width="3.5" stroke-linejoin="round"/>' + FACES[face];
+                if (mirror) art = '<g transform="translate(50 0) scale(-1 1)">' + art + '</g>';
+                if (face === "sleepy") art += mirror ? z(9, 22, 9) + z(4, 13, 7) : z(36, 22, 9) + z(42, 13, 7);
+                return '<svg viewBox="0 0 50 64">' + art + '</svg>';
+            }
+
+            function boop(el) {
+                el.classList.remove("boop");
+                void el.offsetWidth;
+                el.classList.add("boop");
+            }
+
+            document.querySelectorAll(".mascot").forEach(function (el) {
+                var color = el.dataset.color;
+                var face = el.dataset.face;
+                var mirror = el.dataset.mirror === "1";
+                var fl = document.createElement("span");
+                fl.className = "fl";
+                el.appendChild(fl);
+                var draw = function () { fl.innerHTML = mascot(color, face, mirror); };
+                draw();
+                el.addEventListener("click", function () {
+                    face = ORDER[(ORDER.indexOf(face) + 1) % ORDER.length];
+                    draw();
+                    boop(el);
+                    var say = document.createElement("span");
+                    say.className = "say";
+                    say.textContent = pick(SAYS);
+                    el.appendChild(say);
+                    setTimeout(function () { say.remove(); }, 1000);
+                });
+            });
+
+            function onceVisible(el, fn, threshold, margin) {
+                var o = new IntersectionObserver(function (entries) {
+                    if (!entries[0].isIntersecting) return;
+                    o.disconnect();
+                    fn();
+                }, { threshold: threshold || 0.3, rootMargin: margin || "0px" });
+                o.observe(el);
+            }
+
+            var revealer = new IntersectionObserver(function (entries) {
+                entries.forEach(function (e) {
+                    if (!e.isIntersecting) return;
+                    e.target.classList.add("seen");
+                    revealer.unobserve(e.target);
+                });
+            }, { threshold: 0.12 });
+            document.querySelectorAll(".reveal").forEach(function (el) { revealer.observe(el); });
+
+            document.querySelectorAll(".faq details").forEach(function (d) {
+                var sum = d.querySelector("summary");
+                var anim = null;
+                sum.addEventListener("click", function (e) {
+                    e.preventDefault();
+                    if (anim) anim.cancel();
+                    var opening = !d.open;
+                    var from = d.offsetHeight;
+                    if (opening) d.open = true;
+                    var to = opening ? d.offsetHeight : sum.offsetHeight + 4;
+                    d.classList.toggle("is-open", opening);
+                    if (reduce) {
+                        d.open = opening;
+                        return;
+                    }
+                    d.classList.add("anim");
+                    anim = d.animate({ height: [from + "px", to + "px"] }, { duration: 320, easing: "cubic-bezier(0.2, 0.7, 0.2, 1)" });
+                    anim.onfinish = function () {
+                        d.open = opening;
+                        d.classList.remove("anim");
+                        anim = null;
+                    };
+                    anim.oncancel = function () { d.classList.remove("anim"); };
+                });
+            });
+
+            var nav = $("#nav");
+            var onScroll = function () { nav.classList.toggle("scrolled", scrollY > 8); };
+            addEventListener("scroll", onScroll, { passive: true });
+            onScroll();
+
+            onceVisible($("#finale"), function () { $("#finale").classList.add("go"); }, 0.35);
+
+            (function hero() {
+                var src = $("#src");
+                var gutter = $("#gutter");
+                var sam = $("#heroThird");
+                var elena = $("#heroFourth");
+                var counts = document.querySelectorAll(".hero-count");
+                var RX = /(#[^\n]*)|("[^"\n]*"?)|\b(def|return|if|in|for|not|and|or|import|from|True|False|None)\b|\b(\d+)\b|([A-Za-z_]\w*)(?=\()/g;
+                var BASE = "# lunch roulette\n";
+                var FINAL = BASE + 'crew = ["adam", "priya", "sam", "elena"]\n\ndef pick(places):\n    if "salad bar" in places:\n        return "fine, just once"\n    return random.choice(places)\n';
+                var doc = BASE;
+                var caret = doc.length;
+                var busy = false;
+                var on = true;
+                var waiters = [];
+
+                new IntersectionObserver(function (entries) {
+                    on = entries[0].isIntersecting;
+                    if (on) waiters.splice(0).forEach(function (r) { r(); });
+                }).observe($("#heroWindow"));
+
+                function nap(ms) {
+                    return sleep(ms).then(function () {
+                        return on ? null : new Promise(function (r) { waiters.push(r); });
+                    });
+                }
+
+                function esc(s) {
+                    return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+                }
+
+                function paint() {
+                    var kinds = new Array(doc.length).fill("");
+                    var m;
+                    RX.lastIndex = 0;
+                    while ((m = RX.exec(doc))) {
+                        var k = m[1] ? "com" : m[2] ? "str" : m[3] ? "kw" : m[4] ? "num" : "fn";
+                        for (var j = m.index; j < m.index + m[0].length; j++) kinds[j] = k;
+                    }
+                    var html = "";
+                    var run = "";
+                    var cur = "";
+                    var flush = function () {
+                        if (run) html += cur ? '<span class="tk-' + cur + '">' + esc(run) + "</span>" : esc(run);
+                        run = "";
+                    };
+                    for (var i = 0; i <= doc.length; i++) {
+                        if (i === caret) {
+                            flush();
+                            html += '<span class="caret' + (busy ? " busy" : "") + '"></span>';
+                        }
+                        if (i === doc.length) break;
+                        if (kinds[i] !== cur) {
+                            flush();
+                            cur = kinds[i];
+                        }
+                        run += doc[i];
+                    }
+                    flush();
+                    src.innerHTML = html;
+                    var lines = doc.split("\n").length;
+                    var nums = [];
+                    for (var n = 1; n <= lines; n++) nums.push(n);
+                    gutter.textContent = nums.join("\n");
+                }
+
+                function setCrew(n) {
+                    sam.hidden = n < 3;
+                    sam.classList.toggle("pop", n >= 3);
+                    elena.hidden = n < 4;
+                    elena.classList.toggle("pop", n >= 4);
+                    counts.forEach(function (c) { c.textContent = n; });
+                }
+
+                async function typeAt(pos, text) {
+                    caret = pos;
+                    paint();
+                    await nap(260);
+                    busy = true;
+                    for (var i = 0; i < text.length; i++) {
+                        doc = doc.slice(0, caret) + text[i] + doc.slice(caret);
+                        caret++;
+                        paint();
+                        await nap(text[i] === "\n" ? 180 : 30 + Math.random() * 60);
+                    }
+                    busy = false;
+                    paint();
+                }
+
+                async function erase(pos, count) {
+                    caret = pos;
+                    paint();
+                    await nap(420);
+                    busy = true;
+                    for (var i = 0; i < count; i++) {
+                        doc = doc.slice(0, caret - 1) + doc.slice(caret);
+                        caret--;
+                        paint();
+                        await nap(32);
+                    }
+                    busy = false;
+                    paint();
+                }
+
+                if (reduce) {
+                    doc = FINAL;
+                    caret = doc.length;
+                    setCrew(4);
+                    paint();
+                    return;
+                }
+
+                (async function loop() {
+                    for (; ;) {
+                        doc = BASE;
+                        caret = doc.length;
+                        setCrew(2);
+                        paint();
+                        await nap(1000);
+                        await typeAt(doc.length, 'crew = ["adam", "priya"]\n\n');
+                        await nap(800);
+                        setCrew(3);
+                        await nap(1000);
+                        await typeAt(doc.indexOf('"priya"') + 7, ', "sam"');
+                        await nap(700);
+                        setCrew(4);
+                        await nap(1000);
+                        await typeAt(doc.indexOf('"sam"') + 5, ', "elena"');
+                        await nap(700);
+                        await typeAt(doc.length, 'def pick(places):\n    if "salad bar" in places:\n        return "absolutely not"\n');
+                        await nap(1200);
+                        var word = "absolutely not";
+                        await erase(doc.indexOf(word) + word.length, word.length);
+                        await typeAt(caret, "fine, just once");
+                        await nap(900);
+                        await typeAt(doc.length, "    return random.choice(places)\n");
+                        await nap(4500);
+                        src.classList.add("fade");
+                        await sleep(420);
+                        src.classList.remove("fade");
+                    }
+                })();
+            })();
+
+            (function invite() {
+                var P = {
+                    adam: { n: "adam", e: "🦊", c: "#ffc94d" },
+                    priya: { n: "priya", e: "🐸", c: "#6fe3a5" },
+                    sam: { n: "sam", e: "🦄", c: "#ff6fa0" },
+                    elena: { n: "elena", e: "🍩", c: "#a98bff" },
+                };
+                var SCRIPT = [
+                    { w: "adam", t: "jam tonight? working on lunch-roulette" },
+                    { w: "adam", link: "jamboree.sahildash.dev/join/k7q2-x9mf" },
+                    { w: "priya", t: "omw", join: true },
+                    { w: "sam", t: "clicked it and vs code just… opened??", join: true },
+                    { w: "elena", t: "do i need to make an account" },
+                    { w: "adam", t: "nope, just pick a folder" },
+                    { w: "elena", t: "oh. i'm in!", join: true },
+                ];
+                var msgs = $("#msgs");
+                var list = $("#roomList");
+                var stack = $("#stack");
+                var counts = document.querySelectorAll(".room-count");
+                var online = 0;
+                var runId = 0;
+
+                function av(p) {
+                    return '<span class="av" style="--c:' + p.c + '">' + p.e + "</span>";
+                }
+
+                function join(p, me, animate) {
+                    var li = document.createElement("li");
+                    li.className = "person" + (animate ? " pop" : "");
+                    li.innerHTML = av(p) + '<span class="person-name">' + p.n + "</span>" + (me ? '<span class="you">you</span>' : "");
+                    list.appendChild(li);
+                    var a = document.createElement("span");
+                    a.className = "av" + (animate ? " pop" : "");
+                    a.style.setProperty("--c", p.c);
+                    a.textContent = p.e;
+                    stack.appendChild(a);
+                    online++;
+                    counts.forEach(function (c) { c.textContent = online; });
+                }
+
+                function bubble(step) {
+                    var p = P[step.w];
+                    var me = step.w === "adam";
+                    var el = document.createElement("div");
+                    el.className = "msg" + (me ? " me" : "");
+                    var body = step.link ? '<span class="linkb">' + step.link + "</span>" : step.t;
+                    el.innerHTML = (me ? "" : av(p)) + '<div class="bubble">' + (me ? "" : '<span class="who" style="--c:' + p.c + '">' + p.n + "</span>") + body + "</div>";
+                    return el;
+                }
+
+                async function run() {
+                    var id = ++runId;
+                    msgs.innerHTML = "";
+                    list.innerHTML = "";
+                    stack.innerHTML = "";
+                    online = 0;
+                    join(P.adam, true, false);
+                    for (var i = 0; i < SCRIPT.length; i++) {
+                        var step = SCRIPT[i];
+                        if (step.w !== "adam" && !reduce) {
+                            var typing = document.createElement("div");
+                            typing.className = "msg";
+                            typing.innerHTML = av(P[step.w]) + '<div class="bubble typing"><i></i><i></i><i></i></div>';
+                            msgs.appendChild(typing);
+                            await sleep(800 + Math.random() * 500);
+                            if (id !== runId) return;
+                            typing.remove();
+                        } else {
+                            await sleep(600);
+                            if (id !== runId) return;
+                        }
+                        msgs.appendChild(bubble(step));
+                        if (step.join) {
+                            await sleep(550);
+                            if (id !== runId) return;
+                            join(P[step.w], false, true);
+                        }
+                        await sleep(700);
+                        if (id !== runId) return;
+                    }
+                }
+
+                join(P.adam, true, false);
+                $("#replay").addEventListener("click", run);
+                onceVisible($("#inviteCard"), run, 0.5, "0px 0px -30% 0px");
+            })();
+
+            (function sync() {
+                var a = $("#padA");
+                var b = $("#padB");
+                var pill = $("#pill");
+                var auto = true;
+                var pending = {};
+
+                function push(from, to) {
+                    if (pending[to.id]) return;
+                    pending[to.id] = setTimeout(function () {
+                        pending[to.id] = null;
+                        if (to.value === from.value) return;
+                        var focused = document.activeElement === to;
+                        var s = to.selectionStart;
+                        var e = to.selectionEnd;
+                        to.value = from.value;
+                        if (focused) to.setSelectionRange(s, e);
+                        to.scrollTop = from.scrollTop;
+                        }, 140);
+                }
+
+                [a, b].forEach(function (pad) {
+                    var other = pad === a ? b : a;
+                    pad.addEventListener("focus", function () { auto = false; });
+                    pad.addEventListener("input", function () {
+                        auto = false;
+                        push(pad, other);
+                    });
+                });
+
+                var START = a.value;
+                var runId = 0;
+
+                async function demo() {
+                    var id = ++runId;
+                    auto = true;
+                    var lines = ["- gummy worms\n", "- an entire watermelon??\n", "- napkins this time\n"];
+                    for (var i = 0; i < lines.length; i++) {
+                        await sleep(1300);
+                        for (var j = 0; j < lines[i].length; j++) {
+                            if (!auto || id !== runId) return;
+                            b.value += lines[i][j];
+                            push(b, a);
+                            await sleep(50 + Math.random() * 80);
+                        }
+                    }
+                }
+
+                $("#syncReplay").addEventListener("click", function () {
+                    runId++;
+                    a.value = START;
+                    b.value = START;
+                    if (!reduce) demo();
+                });
+
+                if (reduce) return;
+
+                onceVisible($("#syncBox"), demo, 0.5, "0px 0px -30% 0px");
+            })();
+
+            (function profile() {
+                var input = $("#pIn");
+                var form = $("#profileForm");
+                var big = $("#pMascot");
+                var avEl = $("#pAv");
+                var nameEl = $("#pName");
+                var face = "happy";
+
+                function value(name) {
+                    var el = form.querySelector('input[name="' + name + '"]:checked');
+                    return el ? el.value : "";
+                }
+
+                function render(poke) {
+                    var color = value("pc");
+                    var name = input.value.trim() || "Guest";
+                    big.innerHTML = mascot(color, face, false);
+                    avEl.style.setProperty("--c", color);
+                    avEl.textContent = value("pe");
+                    nameEl.textContent = name;
+                    if (poke) boop(big);
+                }
+
+                form.addEventListener("change", function (e) {
+                    if (e.target.type !== "radio") return;
+                    face = pick(ORDER, face);
+                    render(true);
+                });
+
+                input.addEventListener("input", function () {
+                    face = "happy";
+                    render(false);
+                });
+
+                form.addEventListener("submit", function (e) { e.preventDefault(); });
+
+                $("#dice").addEventListener("click", function () {
+                    ["pc", "pe"].forEach(function (name) {
+                        var radios = form.querySelectorAll('input[name="' + name + '"]');
+                        var current = form.querySelector('input[name="' + name + '"]:checked');
+                        pick(Array.prototype.slice.call(radios), current).checked = true;
+                    });
+                    face = pick(ORDER, face);
+                    render(true);
+                });
+
+                big.addEventListener("click", function () {
+                    face = pick(ORDER, face);
+                    render(true);
+                });
+
+                render(false);
+            })();
+
+            (function copy() {
+                var btn = $("#copy");
+                var tag = $("#copyTag");
+                var timer;
+                btn.addEventListener("click", function () {
+                    if (!navigator.clipboard) return;
+                    navigator.clipboard.writeText("ext install rip-super.jamboree").then(function () {
+                        btn.classList.add("ok");
+                        tag.textContent = "copied!";
+                        clearTimeout(timer);
+                        timer = setTimeout(function () {
+                            btn.classList.remove("ok");
+                            tag.textContent = "copy";
+                        }, 1600);
+                    }, function () { });
+                });
+            })();
+        })();
+    </script>
 </body>
 
 </html>

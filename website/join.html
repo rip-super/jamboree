@@ -142,6 +142,12 @@
         }
 
         .cursor {
+            padding: 0;
+            border: 0;
+            background: none;
+            pointer-events: auto;
+            cursor: pointer;
+            -webkit-tap-highlight-color: transparent;
             position: absolute;
             left: var(--cx, 50%);
             top: var(--cy, 50%);
@@ -167,12 +173,81 @@
             }
         }
 
+        .cursor .fl {
+            display: block;
+            width: 100%;
+            height: 100%;
+            animation: float var(--float) ease-in-out calc(var(--delay) + 0.5s) infinite;
+        }
+
         .cursor svg {
             display: block;
             width: 100%;
             height: 100%;
+            overflow: visible;
             filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.3));
-            animation: float var(--float) ease-in-out calc(var(--delay) + 0.5s) infinite;
+            transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1);
+        }
+
+        .cursor:hover svg {
+            transform: scale(1.1) rotate(-6deg);
+        }
+
+        .cursor.boop svg {
+            animation: boop 0.45s cubic-bezier(0.34, 1.56, 0.64, 1);
+        }
+
+        @keyframes boop {
+            0% {
+                transform: scale(1);
+            }
+
+            30% {
+                transform: scale(1.25, 0.8);
+            }
+
+            60% {
+                transform: scale(0.9, 1.15);
+            }
+
+            100% {
+                transform: scale(1);
+            }
+        }
+
+        .say {
+            position: absolute;
+            top: -6px;
+            left: 50%;
+            padding: 3px 9px;
+            border-radius: 9px;
+            background: #fff;
+            color: var(--bg);
+            font: 700 12px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
+            white-space: nowrap;
+            pointer-events: none;
+            animation: say 1s ease-out both;
+        }
+
+        @keyframes say {
+            0% {
+                opacity: 0;
+                transform: translate(-50%, -60%) scale(0.5);
+            }
+
+            20% {
+                opacity: 1;
+                transform: translate(-50%, -100%) scale(1);
+            }
+
+            75% {
+                opacity: 1;
+            }
+
+            100% {
+                opacity: 0;
+                transform: translate(-50%, -150%) scale(1);
+            }
         }
 
         @keyframes float {
@@ -191,7 +266,7 @@
 
             main,
             .cursor,
-            .cursor svg {
+            .cursor .fl {
                 animation: none;
             }
         }
@@ -199,7 +274,7 @@
 </head>
 
 <body>
-    <div class="cursors" id="cursors" aria-hidden="true"></div>
+    <div class="cursors" id="cursors"></div>
 
     <main>
         <div id="invite" hidden>
@@ -288,14 +363,18 @@
                 return min + Math.random() * (max - min);
             }
 
+            var ORDER = ["happy", "wink", "love", "surprised", "silly", "cool", "angry", "sleepy"];
+            var SAYS = ["hi!", "boop", "hehe", "again!", "oi", "wheee", "rude", "jam?", "hey!!"];
             var colors = shuffle(COLORS.slice());
             var faces = shuffle(Object.keys(FACES));
             var box = document.getElementById("cursors");
             var card = document.querySelector("main");
 
             var cursors = SIZES.map(function (size, i) {
-                var el = document.createElement("div");
+                var el = document.createElement("button");
+                el.type = "button";
                 el.className = "cursor";
+                el.setAttribute("aria-label", "Boop the cursor");
                 var s = el.style;
                 s.setProperty("--size", size + "px");
                 s.setProperty("--delay", (0.6 + i * 0.06 + rand(0, 0.08)).toFixed(2) + "s");
@@ -324,7 +403,7 @@
                 var art = '<path d="' + BODY + '" fill="' + c.color + '" stroke="#fff" stroke-width="3.5" stroke-linejoin="round"/>' + FACES[c.face];
                 if (mirror) art = '<g transform="translate(50 0) scale(-1 1)">' + art + '</g>';
                 if (c.face === "sleepy") art += mirror ? z(9, 22, 9) + z(4, 13, 7) : z(36, 22, 9) + z(42, 13, 7);
-                c.el.innerHTML = '<svg viewBox="0 0 50 64">' + art + '</svg>';
+                c.el.innerHTML = '<span class="fl"><svg viewBox="0 0 50 64">' + art + '</svg></span>';
             }
 
             function place() {
@@ -357,6 +436,23 @@
                     c.el.style.setProperty("--r", (side === "left" ? c.tilt : side === "right" ? -c.tilt : c.wobble).toFixed(1) + "deg");
                 });
             }
+
+            cursors.forEach(function (c) {
+                c.el.addEventListener("click", function () {
+                    c.face = ORDER[(ORDER.indexOf(c.face) + 1) % ORDER.length];
+                    var m = c.mirror;
+                    c.mirror = null;
+                    render(c, m);
+                    c.el.classList.remove("boop");
+                    void c.el.offsetWidth;
+                    c.el.classList.add("boop");
+                    var say = document.createElement("span");
+                    say.className = "say";
+                    say.textContent = SAYS[Math.floor(Math.random() * SAYS.length)];
+                    c.el.appendChild(say);
+                    setTimeout(function () { say.remove(); }, 1000);
+                });
+            });
 
             place();
             addEventListener("resize", place);

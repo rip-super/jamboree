@@ -132,6 +132,7 @@
                 "jamboree.serverUrl": {
                     "type": "string",
                     "default": "https://jamboree-api.sahildash.dev",
+                    "scope": "application",
                     "markdownDescription": "Address of the Jamboree server, ex: `https://jam.example.com`. Reload the window after changing it."
                 },
                 "jamboree.statusBar.alignment": {

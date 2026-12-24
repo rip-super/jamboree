@@ -1,16 +1,18 @@
 import { Hono, type Context, type MiddlewareHandler } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import type { WSContext } from "hono/ws";
 import { serve } from "@hono/node-server";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import { createNodeWebSocket } from "@hono/node-ws";
 import * as Y from "yjs";
 import Database from "better-sqlite3";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomInt } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
 
 const app = new Hono();
 const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
 const db = new Database("jamboree.db");
+db.pragma("journal_mode = WAL");
 
 db.exec(`
     CREATE TABLE IF NOT EXISTS users (
@@ -168,6 +170,7 @@ db.exec(`
 `);
 
 db.exec("CREATE INDEX IF NOT EXISTS edit_log_by_doc ON edit_log (jam_id, doc_id, seq)");
+db.exec("CREATE INDEX IF NOT EXISTS edit_log_by_time ON edit_log (jam_id, ts)");
 
 if ((db.pragma("user_version", { simple: true }) as number) === 0) {
     db.pragma("user_version = 1");
@@ -390,7 +393,7 @@ const mergeUsers = db.transaction((fromId: string, intoId: string) => {
 const INVITE_ALPHABET = "23456789abcdefghjkmnpqrstuvwxyz";
 
 function randomInviteCode(): string {
-    const part = () => Array.from({ length: 4 }, () => INVITE_ALPHABET[Math.floor(Math.random() * INVITE_ALPHABET.length)]).join("");
+    const part = () => Array.from({ length: 4 }, () => INVITE_ALPHABET[randomInt(INVITE_ALPHABET.length)]).join("");
     return `${part()}-${part()}`;
 }
 
@@ -431,10 +434,18 @@ function logEvent(jamId: string, docId: string, userId: string | null, kind: str
 }
 
 function flushLog() {
-    if (logQueue.length > 0) writeLog(logQueue.splice(0));
+    if (logQueue.length === 0) return;
+    writeLog(logQueue);
+    logQueue.length = 0;
 }
 
-setInterval(flushLog, 1000).unref();
+function every(ms: number, work: () => void) {
+    setInterval(() => {
+        try { work(); } catch (err) { console.error("couldn't save, trying again soon:", err); }
+    }, ms).unref();
+}
+
+every(1000, flushLog);
 for (const signal of ["SIGINT", "SIGTERM"]) {
     process.on(signal, () => {
         saveAll();
@@ -529,6 +540,7 @@ interface JamRoom {
     live: Map<string, LiveFile>;
     snapshots: Map<string, SnapshotInfo>;
     peers: Set<Peer>;
+    purged: Set<string>;
 }
 
 const rooms = new Map<string, JamRoom>();
@@ -557,10 +569,21 @@ function sanitizeTree(room: JamRoom) {
 }
 
 function purgeFile(jamId: string, room: JamRoom, fileId: string) {
-    room.live.delete(fileId);
+    if (room.live.delete(fileId)) room.purged.add(fileId);
     room.snapshots.delete(fileId);
     deleteLive.run(jamId, fileId);
     removeSnapshot(jamId, fileId);
+}
+
+// a rename can arrive after someone else's delete already purged the file, so its text comes back from the log
+function reviveLive(jamId: string, room: JamRoom, fileId: string) {
+    flushLog();
+    const rows = updatesBetween.all(jamId, fileId, 0, Number.MAX_SAFE_INTEGER) as { seq: number; payload: Buffer }[];
+    if (rows.length === 0) return;
+    const update = Y.mergeUpdates(rows.map((row) => new Uint8Array(row.payload)));
+    room.live.set(fileId, { state: update, pending: [], seq: rows.at(-1)!.seq, dirty: true, sinceCheckpoint: 0 });
+    const msg = JSON.stringify({ type: "update", id: fileId, update: Buffer.from(update).toString("base64") });
+    for (const p of room.peers) p.send(msg);
 }
 
 function watchTree(jamId: string, room: JamRoom) {
@@ -578,6 +601,7 @@ function watchTree(jamId: string, room: JamRoom) {
             const from = removed.get(entry.id) ?? before.get(entry.id)?.path;
             if (from !== undefined && from !== path) logEvent(jamId, entry.id, userId, "rename", null, { meta: { from, to: path }, path });
             else if (!before.has(entry.id)) logEvent(jamId, entry.id, userId, "create", null, { meta: { path, kind: entry.kind }, path });
+            if (entry.kind === "live" && room.purged.delete(entry.id)) reviveLive(jamId, room, entry.id);
         }
         for (const [fileId, path] of removed) {
             if (room.files.has(fileId)) continue;
@@ -598,7 +622,7 @@ function loadRoom(jamId: string): JamRoom {
     let room = rooms.get(jamId);
     if (room) return room;
 
-    room = { tree: new Y.Doc(), clients: new Map(), files: new Map(), live: new Map(), snapshots: new Map(), peers: new Set() };
+    room = { tree: new Y.Doc(), clients: new Map(), files: new Map(), live: new Map(), snapshots: new Map(), peers: new Set(), purged: new Set() };
     for (const row of clientsOf.all(jamId) as { client_id: number; user_id: string }[]) room.clients.set(row.client_id, row.user_id);
     const saved = getTree.get(jamId) as { state: Buffer } | undefined;
     if (saved) Y.applyUpdate(room.tree, saved.state);
@@ -692,7 +716,7 @@ function saveAll() {
     })();
 }
 
-setInterval(saveAll, 5000).unref();
+every(5000, saveAll);
 
 function replay(jamId: string, fileId: string, seq: number): { seq: number; text: string } {
     flushLog();
@@ -783,14 +807,17 @@ function rateLimit(limit: number, windowMs: number): MiddlewareHandler {
     };
 }
 
+const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+app.use(bodyLimit({ maxSize: MAX_UPLOAD_BYTES, onError: (c) => c.json({ error: "that's too big" }, 413) }));
+
 const joinLimit = rateLimit(30, 10 * 60000);
 app.use("/auth/guest", rateLimit(20, 60 * 60000));
 app.use("/jams/join", joinLimit);
 app.use("/invites/*", joinLimit);
 
 app.post("/auth/guest", async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : "Guest";
+    const body = await c.req.json().catch(() => null) ?? {};
+    const name = typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 32) : "Guest";
     const id = randomBytes(8).toString("hex");
     const color = randomFrom(COLORS);
     const avatar = randomFrom(EMOJIS);
@@ -807,7 +834,7 @@ app.post("/auth/github", async (c) => {
     const user = userFromRequest(c);
     if (!user) return c.json({ error: "invalid token" }, 401);
 
-    const body = await c.req.json().catch(() => ({}));
+    const body = await c.req.json().catch(() => null) ?? {};
     if (typeof body.accessToken !== "string" || !body.accessToken || body.accessToken.length > 512) {
         return c.json({ error: "accessToken is required" }, 400);
     }
@@ -865,7 +892,7 @@ app.patch("/me", async (c) => {
     const user = userFromRequest(c);
     if (!user) return c.json({ error: "invalid token" }, 401);
 
-    const body = await c.req.json().catch(() => ({}));
+    const body = await c.req.json().catch(() => null) ?? {};
     let { name, color, avatar } = user;
 
     if (body.name !== undefined) {
@@ -949,8 +976,8 @@ app.post("/jams", async (c) => {
     const user = userFromRequest(c);
     if (!user) return c.json({ error: "invalid token" }, 401);
 
-    const body = await c.req.json().catch(() => ({}));
-    const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : "Untitled Jam";
+    const body = await c.req.json().catch(() => null) ?? {};
+    const name = typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 100) : "Untitled Jam";
     const id = randomBytes(8).toString("hex");
 
     let inviteCode = randomInviteCode();
@@ -966,7 +993,7 @@ app.get("/invites/:code", (c) => {
     const user = userFromRequest(c);
     if (!user) return c.json({ error: "invalid token" }, 401);
 
-    const jam = getJamByCode.get(c.req.param("code").trim()) as { id: string; name: string; invite_code: string } | undefined;
+    const jam = getJamByCode.get(c.req.param("code").trim().toLowerCase()) as { id: string; name: string; invite_code: string } | undefined;
     if (!jam) return c.json({ error: "invalid code" }, 404);
     return c.json({ jamId: jam.id, name: jam.name, inviteCode: jam.invite_code });
 });
@@ -975,8 +1002,8 @@ app.post("/jams/join", async (c) => {
     const user = userFromRequest(c);
     if (!user) return c.json({ error: "invalid token" }, 401);
 
-    const body = await c.req.json().catch(() => ({}));
-    const code = typeof body.code === "string" ? body.code.trim() : "";
+    const body = await c.req.json().catch(() => null) ?? {};
+    const code = typeof body.code === "string" ? body.code.trim().toLowerCase() : "";
     const jam = getJamByCode.get(code) as { id: string; name: string; invite_code: string } | undefined;
     if (!jam) return c.json({ error: "invalid invite code" }, 404);
 
@@ -1027,19 +1054,20 @@ app.put("/jams/:id/files/:fileId/snapshot", async (c) => {
     if (!SHA256.test(hash)) return c.json({ error: "x-sha256 must be the sha-256 of the file" }, 400);
     if (c.req.header("content-encoding") !== "gzip") return c.json({ error: "snapshots must be uploaded gzipped" }, 415);
 
-    const room = rooms.get(jamId) ?? loadRoom(jamId);
+    const gzipped = Buffer.from(await c.req.arrayBuffer());
+    let content: Buffer;
+    try {
+        content = gunzipSync(gzipped, { maxOutputLength: MAX_UPLOAD_BYTES });
+    } catch (err) {
+        if ((err as { code?: string }).code === "ERR_BUFFER_TOO_LARGE") return c.json({ error: "that file is too big" }, 413);
+        return c.json({ error: "that upload isn't valid gzip" }, 400);
+    }
+    if (hashOf(content) !== hash) return c.json({ error: "the upload doesn't match its hash" }, 400);
+
+    const room = loadRoom(jamId);
     try {
         const file = room.files.get(fileId);
         if (file?.kind !== "snapshot") return c.json({ error: "that file isn't a snapshot in this jam" }, 404);
-
-        const gzipped = Buffer.from(await c.req.arrayBuffer());
-        let content: Buffer;
-        try {
-            content = gunzipSync(gzipped);
-        } catch {
-            return c.json({ error: "that upload isn't valid gzip" }, 400);
-        }
-        if (hashOf(content) !== hash) return c.json({ error: "the upload doesn't match its hash" }, 400);
 
         storeSnapshot(jamId, fileId, hash, gzipped, content.length);
         const info = { hash, size: content.length };
@@ -1074,6 +1102,13 @@ app.get("/jams/:id/blobs/:hash", async (c) => {
 });
 
 const connectionJam = new Map<object, string>();
+const lastHeard = new Map<WSContext, number>();
+const SILENT_MS = 90_000;
+
+every(5_000, () => {
+    for (const [ws, at] of lastHeard) if (Date.now() - at > SILENT_MS) (ws.raw as { terminate(): void }).terminate();
+});
+
 const FILE_MESSAGES = new Set(["request_state", "update"]);
 
 function sendError(ws: WSContext, code: string, message: string) {
@@ -1115,6 +1150,10 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
         }
         if (!membershipOf.get(jam.id, me.id)) {
             sendError(ws, "not_a_member", "join with an invite code first");
+            return;
+        }
+        if (connectionJam.has(ws)) {
+            sendError(ws, "bad_message", "already in a jam on this connection");
             return;
         }
         const room = loadRoom(jam.id);
@@ -1209,9 +1248,10 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
 }
 
 app.get("/ws", upgradeWebSocket(() => ({
-    onOpen: () => { },
+    onOpen: (_e, ws) => { lastHeard.set(ws, Date.now()); },
 
     onMessage: (e, ws) => {
+        lastHeard.set(ws, Date.now());
         let msg: any;
         try {
             msg = JSON.parse(e.data.toString());
@@ -1236,6 +1276,7 @@ app.get("/ws", upgradeWebSocket(() => ({
         const jamId = connectionJam.get(ws);
         connectionJam.delete(ws);
         connectionUser.delete(ws);
+        lastHeard.delete(ws);
         if (jamId) {
             const room = rooms.get(jamId);
             if (room) {
@@ -1248,5 +1289,7 @@ app.get("/ws", upgradeWebSocket(() => ({
 })));
 
 const server = serve({ fetch: app.fetch, port: 6006 });
+// node-ws throws on a url like "//", which would take the whole server down
+server.prependListener("upgrade", (req) => { if (!URL.canParse(req.url ?? "", "http://localhost")) req.url = "/"; });
 injectWebSocket(server);
 console.log("Serving on http://localhost:6006");

@@ -8,7 +8,7 @@ import { gzip } from "node:zlib";
 import { promisify } from "node:util";
 import * as os from "node:os";
 import { minimatch } from "minimatch";
-import ignoreLib from "ignore";
+import ignoreLib, { type Ignore } from "ignore";
 
 const DEFAULT_SERVER_URL = "https://jamboree-api.sahildash.dev";
 const JOIN_PAGE_URL = "https://jamboree.sahildash.dev/join";
@@ -19,9 +19,11 @@ const EMOJIS = [
     "🌈", "❄️", "🎸", "🎧", "🎲", "🧩", "🔮", "🎨",
 ];
 
+// fixed until the window reloads, so one server's token never goes to another
+let activeServerUrl: string | undefined;
 function serverUrl(): string {
     const configuration = vscode.workspace.getConfiguration("jamboree").get<string>("serverUrl")?.trim();
-    return (configuration || DEFAULT_SERVER_URL).replace(/\/+$/, "");
+    return activeServerUrl ??= (configuration || DEFAULT_SERVER_URL).replace(/\/+$/, "");
 }
 
 function wsUrl(): string {
@@ -41,7 +43,31 @@ const PROTOCOL_VERSION = 4;
 const IGNORE = ["node_modules", ".git", ".vscode", ".jamboree"];
 const EXCLUDE = `**/{${IGNORE.join(",")}}/**`;
 const ALWAYS_LOCAL = new Set(["node_modules", ".git", ".vscode", ".jamboree"]);
-let gitignore = ignoreLib();
+// folder ("" is the root) -> rules from its .gitignore, null when it has none
+let gitignores = new Map<string, Ignore | null>();
+
+function isGitignored(path: string): boolean {
+    const parts = path.split("/");
+    for (let end = 1; end <= parts.length; end++) {
+        let ignored = false;
+        for (let start = 0; start < end; start++) {
+            const target = parts.slice(start, end).join("/") + (end < parts.length ? "/" : "");
+            const result = gitignores.get(parts.slice(0, start).join("/"))?.test(target);
+            if (result?.ignored) ignored = true;
+            else if (result?.unignored) ignored = false;
+        }
+        if (ignored) return true;
+    }
+    return false;
+}
+
+function isGitignoreFile(path: string): boolean {
+    return path === ".gitignore" || path.endsWith("/.gitignore");
+}
+
+function parentDir(path: string): string {
+    return path.split("/").slice(0, -1).join("/");
+}
 
 function comparableSegment(segment: string): string {
     return segment.normalize("NFC").replace(/\p{Default_Ignorable_Code_Point}/gu, "").replace(/[. ]+$/, "").toLowerCase();
@@ -70,7 +96,8 @@ function hashBytes(bytes: Uint8Array): string {
 
 type FileKind = "live" | "snapshot";
 interface TreeEntry { id: string; kind: FileKind };
-interface BaselineEntry { id: string | null; hash: string };
+// unconfirmed: added here, but the server hasn't answered since, so it may never have heard of it
+interface BaselineEntry { id: string | null; hash: string; unconfirmed?: boolean };
 
 const FILE_ID = /^[0-9a-f]{16}$/;
 
@@ -134,9 +161,8 @@ function missingFromServer(doc: Y.Doc, serverSv: Uint8Array, serverDs: DeleteRan
     return null;
 }
 
-function replaceText(ytext: Y.Text, text: string) {
-    const current = ytext.toString();
-    if (current === text) return;
+// how much of the start and end two texts share
+function sharedEnds(current: string, text: string): { start: number; end: number } {
     const max = Math.min(current.length, text.length);
     let start = 0;
     while (start < max && current.charCodeAt(start) === text.charCodeAt(start)) start++;
@@ -144,8 +170,30 @@ function replaceText(ytext: Y.Text, text: string) {
     let end = 0;
     while (end < max - start && current.charCodeAt(current.length - 1 - end) === text.charCodeAt(text.length - 1 - end)) end++;
     if (end > 0 && /[\uDC00-\uDFFF]/.test(text[text.length - end])) end--;
+    return { start, end };
+}
+
+function replaceText(ytext: Y.Text, text: string) {
+    const current = ytext.toString();
+    if (current === text) return;
+    const { start, end } = sharedEnds(current, text);
     if (current.length - start - end > 0) ytext.delete(start, current.length - start - end);
     if (text.length - start - end > 0) ytext.insert(start, text.slice(start, text.length - end));
+}
+
+function withEol(text: string, eol: string): string {
+    return text.replace(/\r\n|\r|\n/g, eol);
+}
+
+function takeChanges(ytext: Y.Text, changes: readonly vscode.TextDocumentContentChangeEvent[], text: string) {
+    const before = text.length - changes.reduce((n, change) => n + change.text.length - change.rangeLength, 0);
+    if (before === ytext.length) {
+        for (const change of changes) {
+            if (change.rangeLength > 0) ytext.delete(change.rangeOffset, change.rangeLength);
+            if (change.text) ytext.insert(change.rangeOffset, change.text);
+        }
+    }
+    replaceText(ytext, text);
 }
 
 function getBaseline(context: vscode.ExtensionContext, jamId: string): Record<string, BaselineEntry> {
@@ -210,6 +258,8 @@ async function ensureIdentity(context: vscode.ExtensionContext): Promise<Identit
     const existingToken = await context.secrets.get(tokenKey());
     if (existingToken) {
         const res = await fetch(`${serverUrl()}/me`, { headers: { authorization: `Bearer ${existingToken}` } });
+        // only 401 means the account is gone, anything else is the server having a bad day
+        if (!res.ok && res.status !== 401) throw new Error(`server said ${res.status}`);
         if (res.ok) {
             const user = await res.json() as { id: string; name: string; color: string; avatar: string | null; picture: string | null; github: string | null };
             return { userId: user.id, token: existingToken, name: user.name, color: user.color, avatar: user.avatar ?? null, picture: user.picture ?? null, github: user.github ?? null };
@@ -233,7 +283,7 @@ function looksGenerated(bytes: Uint8Array): boolean {
     return GENERATED_MARKER.test(head);
 }
 
-let jamConfig: { snapshot: string[]; local: string[] } = { snapshot: [], local: [] };
+let jamConfig: { snapshot: string[]; local: Ignore } = { snapshot: [], local: ignoreLib() };
 
 function isBinaryContent(bytes: Uint8Array): boolean {
     const sampleLen = Math.min(bytes.length, 512);
@@ -243,12 +293,21 @@ function isBinaryContent(bytes: Uint8Array): boolean {
     return false;
 }
 
+function isUtf8(bytes: Uint8Array, stillWriting = false): boolean {
+    try {
+        new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: stillWriting });
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 function classify(path: string, bytes: Uint8Array): FileKind {
     const name = path.split("/").pop() ?? path;
     if (jamConfig.snapshot.some((pattern) => minimatch(path, pattern))) return "snapshot";
     if (LOCKFILES.includes(name)) return "snapshot";
     if (bytes.length > SNAPSHOT_SIZE_LIMIT) return "snapshot";
-    if (isBinaryContent(bytes)) return "snapshot";
+    if (isBinaryContent(bytes) || !isUtf8(bytes)) return "snapshot";
     if (looksGenerated(bytes)) return "snapshot";
     return "live";
 }
@@ -256,8 +315,7 @@ function classify(path: string, bytes: Uint8Array): FileKind {
 function isIgnored(path: string): boolean {
     if (path === "jam.json") return false;
     if (!isSafePath(path) || isAlwaysLocal(path)) return true;
-    if (gitignore.ignores(path)) return true;
-    return jamConfig.local.some((pattern) => minimatch(path, pattern));
+    return isGitignored(path) || jamConfig.local.ignores(path);
 }
 
 const WINDOWS_RESERVED_NAMES = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/;
@@ -302,26 +360,27 @@ function folderLabel(uri: vscode.Uri): string {
 }
 
 const PAUSED_SAVE_ACTIONS_KEY = "jamboree.pausedSaveActions";
-const SAVE_ACTIONS = ["formatOnSave", "codeActionsOnSave"] as const;
+const SAVE_ACTIONS = ["formatOnSave", "codeActionsOnSave", "trimTrailingWhitespace", "insertFinalNewline", "trimFinalNewlines"] as const;
 
 interface PausedSetting { key: string; language: string | null; had: boolean; value: unknown }
 interface PausedSaveActions { createdFile: boolean; settings: PausedSetting[] }
 
 function saveActionIsOn(key: string, value: unknown): boolean {
-    if (key === "formatOnSave") return value === true;
+    if (key !== "codeActionsOnSave") return value === true;
     if (Array.isArray(value)) return value.length > 0;
     if (value && typeof value === "object") return Object.values(value).some((v) => v === true || v === "explicit" || v === "always");
     return false;
 }
 
 function quietSaveAction(key: string, value: unknown): unknown {
-    if (key === "formatOnSave") return false;
+    if (key !== "codeActionsOnSave") return false;
     if (Array.isArray(value)) return [];
     return Object.fromEntries(Object.keys(value as object).map((action) => [action, "never"]));
 }
 
-function editorConfig(folder: vscode.WorkspaceFolder, language: string | null) {
-    return vscode.workspace.getConfiguration("editor", language ? { uri: folder.uri, languageId: language } : folder.uri);
+function saveActionConfig(key: string, folder: vscode.WorkspaceFolder, language: string | null) {
+    const section = key === "formatOnSave" || key === "codeActionsOnSave" ? "editor" : "files";
+    return vscode.workspace.getConfiguration(section, language ? { uri: folder.uri, languageId: language } : folder.uri);
 }
 
 async function pauseSaveActions(context: vscode.ExtensionContext, folder: vscode.WorkspaceFolder): Promise<boolean> {
@@ -334,8 +393,8 @@ async function pauseSaveActions(context: vscode.ExtensionContext, folder: vscode
     const writes: { key: string; language: string | null; value: unknown }[] = [];
 
     for (const language of [null, ...await vscode.languages.getLanguages()]) {
-        const config = editorConfig(folder, language);
         for (const key of SAVE_ACTIONS) {
+            const config = saveActionConfig(key, folder, language);
             const info = config.inspect(key);
             if (!info) continue;
             const hasLanguageValue = [info.defaultLanguageValue, info.globalLanguageValue, info.workspaceLanguageValue, info.workspaceFolderLanguageValue]
@@ -352,7 +411,7 @@ async function pauseSaveActions(context: vscode.ExtensionContext, folder: vscode
 
     await context.globalState.update(PAUSED_SAVE_ACTIONS_KEY, { ...all, [id]: { createdFile, settings } });
     for (const w of writes) {
-        await editorConfig(folder, w.language).update(w.key, w.value, vscode.ConfigurationTarget.Workspace, w.language !== null);
+        await saveActionConfig(w.key, folder, w.language).update(w.key, w.value, vscode.ConfigurationTarget.Workspace, w.language !== null);
     }
     return true;
 }
@@ -365,7 +424,7 @@ async function resumeSaveActions(context: vscode.ExtensionContext, folder: vscod
 
     for (const s of paused.settings) {
         try {
-            await editorConfig(folder, s.language).update(s.key, s.had ? s.value : undefined, vscode.ConfigurationTarget.Workspace, s.language !== null);
+            await saveActionConfig(s.key, folder, s.language).update(s.key, s.had ? s.value : undefined, vscode.ConfigurationTarget.Workspace, s.language !== null);
         } catch { }
     }
     const languages = new Set(paused.settings.map((s) => s.language).filter((l): l is string => l !== null));
@@ -394,7 +453,13 @@ async function removeEmptySettingsFile(folder: vscode.WorkspaceFolder) {
     } catch { }
 }
 
+function sleep(ms: number): Promise<void> {
+    return new Promise((done) => setTimeout(done, ms));
+}
+
 interface SyncHooks {
+    quiet: boolean;
+    onUnauthorized(): void;
     onJamGone(reason: "deleted" | "not_member"): void,
     onOutdated(): void;
     onConnection(state: Connection): void;
@@ -410,7 +475,10 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     const paths = tree.getMap<TreeEntry>("paths");
     let pathOfId = new Map<string, string>();
     const docs = new Map<string, Y.Doc>();
-    const applying = new Map<string, boolean>();
+    const syncing = new Set<string>();
+    const landing = new Map<string, { text: string; state: Uint8Array }>();
+    const mirrors = new Map<string, Y.Doc>();
+    const writtenHash = new Map<string, string>();
     const applyingDisk = new Set<string>();
     const lastSnapshotHash = new Map<string, string>();
     const suppressDiskWrite = new Set<string>();
@@ -473,9 +541,11 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     const liveBaseline: Record<string, BaselineEntry> = getBaseline(context, jam.jamId);
     let baselineFlushTimer: NodeJS.Timeout | undefined;
     function touchBaseline(path: string, entry: BaselineEntry | null) {
+        const old = liveBaseline[path];
         if (entry === null) delete liveBaseline[path];
-        else liveBaseline[path] = entry;
+        else liveBaseline[path] = old?.unconfirmed && old.id === entry.id ? { ...entry, unconfirmed: true } : entry;
         clearTimeout(baselineFlushTimer);
+        if (stopped) return;
         baselineFlushTimer = setTimeout(() => setBaseline(context, jam.jamId, liveBaseline), 500);
     }
     function flushBaselineNow() {
@@ -483,8 +553,20 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         return setBaseline(context, jam.jamId, liveBaseline);
     }
 
-    jamConfig = { snapshot: [], local: [] };
-    gitignore = ignoreLib();
+    // a pong means the server handled everything sent before its ping
+    let awaitingPong: string[] = [];
+    function confirmBaseline() {
+        for (const path of awaitingPong) {
+            const entry = liveBaseline[path];
+            if (!entry?.unconfirmed) continue;
+            delete entry.unconfirmed;
+            touchBaseline(path, entry);
+        }
+        awaitingPong = [];
+    }
+
+    jamConfig = { snapshot: [], local: ignoreLib() };
+    gitignores = new Map();
 
     const ws = new WebSocket(wsUrl());
     let opened = false;
@@ -496,6 +578,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             return;
         }
         answered = false;
+        awaitingPong = Object.keys(liveBaseline).filter((path) => liveBaseline[path].unconfirmed);
         send({ type: "ping" });
     }, HEARTBEAT_MS);
 
@@ -522,23 +605,40 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         if (txn.origin === "remote" && reconciled) void applyRemoteTree(new Map(event.changes.keys), before);
     });
 
-    async function loadJamConfig() {
+    async function readLocal(path: string): Promise<Uint8Array | null> {
+        try { return await vscode.workspace.fs.readFile(vscode.Uri.joinPath(folder.uri, path)); } catch { return null; }
+    }
+
+    async function loadJamConfig(fallback?: Uint8Array) {
+        const bytes = await readLocal("jam.json") ?? fallback;
+        if (!bytes) {
+            jamConfig = { snapshot: [], local: ignoreLib() };
+            return;
+        }
         try {
-            const bytes = await vscode.workspace.fs.readFile(vscode.Uri.joinPath(folder.uri, "jam.json"));
             const parsed = JSON.parse(decoder.decode(bytes));
-            jamConfig = { snapshot: parsed.snapshot ?? [], local: parsed.local ?? [] };
+            const patterns = (value: unknown) => (Array.isArray(value) ? value : value === undefined ? [] : [value]).filter((p) => typeof p === "string");
+            jamConfig = { snapshot: patterns(parsed.snapshot), local: ignoreLib().add(patterns(parsed.local)) };
         } catch {
-            jamConfig = { snapshot: [], local: [] };
+            vscode.window.showWarningMessage("jamboree: jam.json isn't valid JSON, so new changes in it are being ignored. Files it should keep on your computer might get shared.");
         }
     }
 
-    async function loadGitignore() {
-        try {
-            const bytes = await vscode.workspace.fs.readFile(vscode.Uri.joinPath(folder.uri, ".gitignore"));
-            gitignore = ignoreLib().add(decoder.decode(bytes));
-        } catch {
-            gitignore = ignoreLib();
+    async function loadGitignore(dir: string, fallback?: Uint8Array) {
+        const bytes = await readLocal(dir ? `${dir}/.gitignore` : ".gitignore") ?? fallback;
+        gitignores.set(dir, bytes ? ignoreLib().add(decoder.decode(bytes)) : null);
+    }
+
+    async function loadGitignoresAbove(path: string) {
+        for (let dir = parentDir(path); ; dir = parentDir(dir)) {
+            if (!gitignores.has(dir)) await loadGitignore(dir);
+            if (!dir) return;
         }
+    }
+
+    async function reloadRules(path: string) {
+        if (path === "jam.json") await loadJamConfig();
+        if (isGitignoreFile(path)) await loadGitignore(parentDir(path));
     }
 
     function scheduleSave(path: string) {
@@ -550,6 +650,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     }
 
     function relPath(uri: vscode.Uri): string | null {
+        if (vscode.workspace.getWorkspaceFolder(uri)?.uri.toString() !== folder.uri.toString()) return null;
         const rel = vscode.workspace.asRelativePath(uri, false);
         return rel.startsWith("..") || rel === uri.fsPath ? null : rel;
     }
@@ -563,24 +664,67 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
     }
 
-    async function uploadSnapshot(path: string, entry: TreeEntry, bytes: Uint8Array) {
+    let freeSlots = 6;
+    const waitingForSlot: (() => void)[] = [];
+    async function transfer<T>(work: () => Promise<T | null>): Promise<T | null> {
+        if (freeSlots > 0) freeSlots--;
+        else await new Promise<void>((go) => waitingForSlot.push(go));
+        try {
+            for (let tries = 0; tries < 4 && !stopped; tries++) {
+                if (tries > 0) await sleep(250 * 2 ** tries);
+                try {
+                    const result = await work();
+                    if (result !== null) return result;
+                } catch { }
+            }
+            return null;
+        } finally {
+            const next = waitingForSlot.shift();
+            if (next) next();
+            else freeSlots++;
+        }
+    }
+
+    // one upload at a time per file, so an older version can't land after a newer one
+    const uploads = new Map<string, Promise<void>>();
+    const announcedWhileUploading = new Map<string, string>();
+    function uploadSnapshot(path: string, entry: TreeEntry, bytes: Uint8Array): Promise<void> {
+        const upload = (uploads.get(entry.id) ?? Promise.resolve()).then(() => putSnapshot(path, entry, bytes)).then(() => {
+            if (uploads.get(entry.id) !== upload) return;
+            uploads.delete(entry.id);
+            const announced = announcedWhileUploading.get(entry.id);
+            announcedWhileUploading.delete(entry.id);
+            if (announced && !stopped) void receiveSnapshot(entry.id, announced);
+        });
+        uploads.set(entry.id, upload);
+        return upload;
+    }
+
+    async function putSnapshot(path: string, entry: TreeEntry, bytes: Uint8Array) {
         const hash = hashBytes(bytes);
         if (lastSnapshotHash.get(entry.id) === hash) return;
-        try {
+        const body = await gzipAsync(bytes);
+        const status = await transfer(async () => {
             const res = await fetch(`${serverUrl()}/jams/${jam.jamId}/files/${entry.id}/snapshot`, {
                 method: "PUT",
                 headers: { authorization: `Bearer ${token}`, "content-type": "application/octet-stream", "content-encoding": "gzip", "x-sha256": hash },
-                body: await gzipAsync(bytes),
+                body,
                 signal: AbortSignal.timeout(120_000),
             });
-            if (!res.ok) throw new Error(`server said ${res.status}`);
-            lastSnapshotHash.set(entry.id, hash);
-            if (entryAt(path)?.id === entry.id) touchBaseline(path, { id: entry.id, hash });
-        } catch { }
+            return res.ok || res.status === 413 ? res.status : null;
+        });
+        if (status === null || status === 413) {
+            if (!stopped && pathOfId.has(entry.id)) {
+                vscode.window.showWarningMessage(`jamboree: couldn't upload ${path}${status === 413 ? " because it's too big" : ""}. Your friends don't have this version.`);
+            }
+            return;
+        }
+        lastSnapshotHash.set(entry.id, hash);
+        if (entryAt(path)?.id === entry.id) touchBaseline(path, { id: entry.id, hash });
     }
 
-    async function downloadSnapshot(hash: string): Promise<Uint8Array | null> {
-        try {
+    function downloadSnapshot(hash: string): Promise<Uint8Array | null> {
+        return transfer(async () => {
             const res = await fetch(`${serverUrl()}/jams/${jam.jamId}/blobs/${hash}`, {
                 headers: { authorization: `Bearer ${token}` },
                 signal: AbortSignal.timeout(120_000),
@@ -589,22 +733,24 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 const bytes = new Uint8Array(await res.arrayBuffer());
                 if (hashBytes(bytes) === hash) return bytes;
             }
-        } catch { }
-
-        return null;
+            return null;
+        });
     }
 
     async function receiveSnapshot(id: string, hash: string) {
+        if (uploads.has(id)) {
+            announcedWhileUploading.set(id, hash);
+            return;
+        }
+        if (lastSnapshotHash.get(id) === hash) return;
         const path = pathOfId.get(id);
-        const uri = path ? jamUri(path) : null;
-        if (!path || !uri) return;
+        if (!path || !jamUri(path)) return;
 
-        const readLocal = async () => { try { return await vscode.workspace.fs.readFile(uri); } catch { return null; } };
-        let local = await readLocal();
+        let local = await readLocal(path);
         if (!local || hashBytes(local) !== hash) {
             const bytes = await downloadSnapshot(hash);
             if (!bytes || pathOfId.get(id) !== path) return;
-            local = await readLocal();
+            local = await readLocal(path);
             if (!local || hashBytes(local) !== hash) {
                 await writeBinaryToDisk(path, bytes);
             }
@@ -625,8 +771,14 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     async function writeToDisk(path: string, content: string) {
         const uri = jamUri(path);
         if (!uri) return;
+        const bytes = encoder.encode(content);
         applyingDisk.add(path);
-        await vscode.workspace.fs.writeFile(uri, encoder.encode(content));
+        writtenHash.set(path, hashBytes(bytes));
+        try {
+            await vscode.workspace.fs.writeFile(uri, bytes);
+        } catch {
+            touchBaseline(path, null);
+        }
         setTimeout(() => applyingDisk.delete(path), 50);
     }
     async function deleteFromDisk(path: string) {
@@ -696,23 +848,106 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         lastSnapshotHash.delete(id);
     }
 
-    function applyToEditor(path: string, text: string) {
-        const editor = vscode.window.visibleTextEditors.find((e) => relPath(e.document.uri) === path);
-        if (!editor) {
-            writeToDisk(path, text);
-            return;
-        }
+    function openDocument(path: string): vscode.TextDocument | undefined {
+        return vscode.workspace.textDocuments.find((d) => !d.isClosed && relPath(d.uri) === path);
+    }
 
-        applying.set(path, true);
-        const full = new vscode.Range(
-            editor.document.positionAt(0),
-            editor.document.positionAt(editor.document.getText().length),
-        );
-        editor.edit((b) => b.replace(full, text), { undoStopBefore: false, undoStopAfter: false })
-            .then(() => {
-                applying.set(path, false);
-                scheduleSave(path);
-            });
+    // applying our own edits from another doc makes yjs pick a new client id, which the server would refuse
+    function mergeInto(doc: Y.Doc, update: Uint8Array, origin?: unknown) {
+        const id = doc.clientID;
+        Y.applyUpdate(doc, update, origin);
+        doc.clientID = id;
+    }
+
+    // while a friend's edit is on its way into an open editor, the mirror is what that editor still shows.
+    // typing goes into the mirror first so its offsets line up, then merges into the real doc
+    function applyRemote(id: string, update: Uint8Array) {
+        const { ydoc } = getDoc(id, undefined, true);
+        const path = pathOfId.get(id);
+        if (path && !mirrors.has(id) && openDocument(path)) {
+            const mirror = new Y.Doc();
+            mirror.clientID = ydoc.clientID;
+            mergeInto(mirror, Y.encodeStateAsUpdate(ydoc));
+            mirrors.set(id, mirror);
+        }
+        Y.applyUpdate(ydoc, update, "remote");
+        if (mirrors.has(id)) void syncToEditor(id);
+    }
+
+    function takeLocalChange(id: string, e: vscode.TextDocumentChangeEvent): boolean {
+        const text = e.document.getText();
+        const { ydoc, ytext } = getDoc(id);
+        const mirror = mirrors.get(id);
+        const arriving = landing.get(id);
+        if (arriving && withEol(arriving.text, "\n") === withEol(text, "\n")) {
+            if (mirror) mergeInto(mirror, arriving.state);
+            return false;
+        }
+        if (!mirror) {
+            if (ytext.toString() === text) return false;
+            ydoc.transact(() => takeChanges(ytext, e.contentChanges, text), editSource(e));
+            return true;
+        }
+        mirror.transact(() => takeChanges(mirror.getText("content"), e.contentChanges, text));
+        mergeInto(ydoc, Y.encodeStateAsUpdate(mirror, Y.encodeStateVector(ydoc)), editSource(e));
+        return true;
+    }
+
+    function editDocument(document: vscode.TextDocument, text: string, eol: vscode.EndOfLine): Thenable<boolean> {
+        const current = document.getText();
+        const target = withEol(text, document.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n");
+        const { start, end } = sharedEnds(current, target);
+        const range = new vscode.Range(document.positionAt(start), document.positionAt(current.length - end));
+        const inserted = target.slice(start, target.length - end);
+
+        const editor = vscode.window.visibleTextEditors.find((e) => e.document === document);
+        if (editor) {
+            return editor.edit((b) => {
+                if (current !== target) b.replace(range, inserted);
+                if (document.eol !== eol) b.setEndOfLine(eol);
+            }, { undoStopBefore: false, undoStopAfter: false });
+        }
+        const edits = current !== target ? [vscode.TextEdit.replace(range, inserted)] : [];
+        if (document.eol !== eol) edits.push(vscode.TextEdit.setEndOfLine(eol));
+        const edit = new vscode.WorkspaceEdit();
+        edit.set(document.uri, edits);
+        return vscode.workspace.applyEdit(edit);
+    }
+
+    async function syncToEditor(id: string) {
+        if (syncing.has(id)) return;
+        syncing.add(id);
+        try {
+            for (let tries = 0; tries < 200 && !stopped; tries++) {
+                const path = pathOfId.get(id);
+                const ydoc = docs.get(id);
+                if (!path || !ydoc) return;
+                const text = ydoc.getText("content").toString();
+
+                const document = openDocument(path);
+                if (!document) {
+                    await writeToDisk(path, text);
+                    if (openDocument(path)) await sleep(200); // opened meanwhile, give vscode time to reload it
+                    else if (docs.get(id)?.getText("content").toString() === text) return;
+                    continue;
+                }
+
+                const eol = text.includes("\r\n") ? vscode.EndOfLine.CRLF : text.includes("\n") ? vscode.EndOfLine.LF : document.eol;
+                if (document.eol === eol && withEol(document.getText(), "\n") === withEol(text, "\n")) {
+                    scheduleSave(path);
+                    return;
+                }
+                landing.set(id, { text, state: Y.encodeStateAsUpdate(ydoc) });
+                let ok = false;
+                try { ok = await editDocument(document, text, eol); } catch { }
+                landing.delete(id);
+                if (!ok) await sleep(5);
+            }
+        } finally {
+            syncing.delete(id);
+            mirrors.get(id)?.destroy();
+            mirrors.delete(id);
+        }
     }
 
     function getDoc(id: string, seedContent?: string, skipRequestState = false): { ydoc: Y.Doc; ytext: Y.Text } {
@@ -737,9 +972,9 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             ytext.observe((_, txn) => {
                 const path = pathOfId.get(id);
                 if (!path) return;
-                const text = ytext.toString();
-                touchBaseline(path, { id, hash: hashBytes(encoder.encode(text)) });
-                if (!txn.local && !suppressDiskWrite.has(id)) applyToEditor(path, text);
+                if (suppressDiskWrite.has(id)) return;
+                touchBaseline(path, { id, hash: hashBytes(encoder.encode(ytext.toString())) });
+                if (!txn.local) void syncToEditor(id);
             });
 
             if (seedContent) ydoc.transact(() => ytext.insert(0, seedContent), "tool");
@@ -754,18 +989,16 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         return { ydoc, ytext };
     }
 
-    function addToTree(path: string, bytes: Uint8Array) {
-        const entry: TreeEntry = { id: newFileId(), kind: classify(path, bytes) };
-        const replaced = entryAt(path);
-        tree.transact(() => paths.set(path, entry), "local");
-        if (replaced) forget(replaced.id);
-
-        if (entry.kind === "snapshot") {
-            void uploadSnapshot(path, entry, bytes);
-            return;
+    function addToTree(files: [path: string, bytes: Uint8Array][]) {
+        const added = files.map(([path, bytes]) => ({ path, bytes, replaced: entryAt(path), entry: { id: newFileId(), kind: classify(path, bytes) } }));
+        tree.transact(() => { for (const { path, entry } of added) paths.set(path, entry); }, "local");
+        for (const { path, bytes, replaced, entry } of added) {
+            if (replaced) forget(replaced.id);
+            if (entry.kind === "live") getDoc(entry.id, decoder.decode(bytes), true);
+            // an empty hash means this content still has to be uploaded
+            touchBaseline(path, { id: entry.id, hash: entry.kind === "live" ? hashBytes(bytes) : "", unconfirmed: true });
+            if (entry.kind === "snapshot") void uploadSnapshot(path, entry, bytes);
         }
-        getDoc(entry.id, decoder.decode(bytes), true);
-        touchBaseline(path, { id: entry.id, hash: hashBytes(bytes) });
     }
 
     function removeFromTree(path: string) {
@@ -855,7 +1088,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         const { ytext } = getDoc(entry.id);
         const text = ytext.toString();
         touchBaseline(path, { id: entry.id, hash: hashBytes(encoder.encode(text)) });
-        applyToEditor(path, text);
+        await syncToEditor(entry.id);
     }
 
     function applyRemoteTree(changes: Map<string, { action: "add" | "update" | "delete"; oldValue: unknown }>, before: Map<string, string>) {
@@ -892,16 +1125,18 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         });
     }
 
-    function seedFromEditor(path: string, text: string) {
-        if (isIgnored(path) || entryAt(path) || isRenaming(path)) return;
-        addToTree(path, encoder.encode(text));
+    async function seedFromEditor(path: string, document: vscode.TextDocument) {
+        if (entryAt(path)) return;
+        await loadGitignoresAbove(path);
+        if (stopped || isIgnored(path) || entryAt(path) || isRenaming(path)) return;
+        addToTree([[path, encoder.encode(document.getText())]]);
     }
 
     async function loadFromDisk(uri: vscode.Uri) {
         const path = relPath(uri);
         if (!path) return;
-        if (path === "jam.json") await loadJamConfig();
-        if (path === ".gitignore") await loadGitignore();
+        await reloadRules(path);
+        await loadGitignoresAbove(path);
         if (isIgnored(path) || entryAt(path) || isRenaming(path)) return;
 
         try {
@@ -913,7 +1148,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             }
             const bytes = await vscode.workspace.fs.readFile(uri);
             if (stopped || entryAt(path)) return;
-            addToTree(path, bytes);
+            addToTree([[path, bytes]]);
         } catch { }
     }
 
@@ -927,17 +1162,6 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     }
 
     async function reconcile() {
-        await Promise.all([loadJamConfig(), loadGitignore()]);
-        if (stopped) return;
-
-        const localUris = await vscode.workspace.findFiles(new vscode.RelativePattern(folder, "**/*"), EXCLUDE);
-        const localBytes = new Map<string, Uint8Array>();
-        for (const uri of localUris) {
-            const path = relPath(uri);
-            if (!path || isIgnored(path)) continue;
-            try { localBytes.set(path, await vscode.workspace.fs.readFile(uri)); } catch { }
-        }
-
         const EMPTY_HASH = hashBytes(new Uint8Array());
         type Remote = Catchup & { entry: TreeEntry };
         const remotes = new Map<string, Remote>();
@@ -948,6 +1172,33 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             if (entry.kind === "snapshot" && !got) pending.add(path);
             else remotes.set(path, { hash: EMPTY_HASH, bytes: new Uint8Array(), ...got, entry });
         }
+
+        await loadJamConfig(remotes.get("jam.json")?.bytes);
+        for (const [path, remote] of remotes) if (isGitignoreFile(path)) await loadGitignore(parentDir(path), remote.bytes);
+
+        for (const doc of vscode.workspace.textDocuments) {
+            if (doc.isDirty && relPath(doc.uri)) await doc.save();
+        }
+
+        const localUris = await vscode.workspace.findFiles(new vscode.RelativePattern(folder, "**/*"), EXCLUDE);
+        const localPaths = new Set(localUris.map(relPath).filter((path): path is string => path !== null));
+        const localBytes = new Map<string, Uint8Array>();
+        const readErrors = new Set<string>();
+        // findFiles skips anything in files.exclude, so files we already sync are looked up directly
+        for (const path of new Set([...localPaths, ...Object.keys(liveBaseline), ...remotes.keys()])) {
+            await loadGitignoresAbove(path);
+            const uri = jamUri(path);
+            if (!uri || isIgnored(path)) continue;
+            try {
+                localBytes.set(path, await vscode.workspace.fs.readFile(uri));
+            } catch (err) {
+                if (!(err instanceof vscode.FileSystemError) || err.code !== "FileNotFound") readErrors.add(path);
+            }
+        }
+        if (stopped) return;
+
+        // an empty folder is a fresh or lost copy, not someone deleting the whole jam
+        if (localBytes.size === 0) for (const path of Object.keys(liveBaseline)) delete liveBaseline[path];
         const transfers: Promise<void>[] = [];
 
         for (const [path, base] of Object.entries(liveBaseline)) {
@@ -971,17 +1222,19 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         function acceptRemote(path: string, remote: Remote) {
             const { id, kind } = remote.entry;
             if (kind === "snapshot") {
-                lastSnapshotHash.set(id, remote.hash);
-                transfers.push(downloadSnapshot(remote.hash).then((bytes) => {
-                    if (bytes && pathOfId.get(id) === path) return writeBinaryToDisk(path, bytes);
+                transfers.push(downloadSnapshot(remote.hash).then(async (bytes) => {
+                    if (!bytes || stopped || pathOfId.get(id) !== path) return;
+                    await writeBinaryToDisk(path, bytes);
+                    lastSnapshotHash.set(id, remote.hash);
+                    touchBaseline(path, { id, hash: remote.hash });
                 }));
             } else {
                 suppressDiskWrite.add(id);
                 const { ytext } = remote.rawUpdate ? applyKnownUpdate(id, remote.rawUpdate) : getDoc(id, undefined, true);
                 suppressDiskWrite.delete(id);
-                applyToEditor(path, ytext.toString());
+                const hash = hashBytes(encoder.encode(ytext.toString()));
+                transfers.push(syncToEditor(id).then(() => { if (!stopped) touchBaseline(path, { id, hash }); }));
             }
-            liveBaseline[path] = { id, hash: remote.hash };
         }
 
         function adoptRemote(path: string, remote: Remote) {
@@ -997,10 +1250,11 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             liveBaseline[path] = { id, hash: remote.hash };
         }
 
+        const adds: [path: string, bytes: Uint8Array][] = [];
         function keepLocalAndUpload(path: string, bytes: Uint8Array, remote?: Remote) {
             const kind = classify(path, bytes);
             if (!remote || remote.entry.kind !== kind) {
-                addToTree(path, bytes);
+                adds.push([path, bytes]);
                 return;
             }
 
@@ -1014,15 +1268,21 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 if (remote.rawUpdate) Y.applyUpdate(ydoc, remote.rawUpdate, "remote");
                 suppressDiskWrite.delete(id);
                 ydoc.transact(() => replaceText(ytext, decoder.decode(bytes)), "tool");
+                liveBaseline[path] = { id, hash: hashBytes(bytes) };
             }
-            liveBaseline[path] = { id, hash: hashBytes(bytes) };
         }
 
         const allPaths = new Set([...localBytes.keys(), ...remotes.keys(), ...Object.keys(liveBaseline)]);
         for (const path of allPaths) {
-            if (isIgnored(path) || pending.has(path)) continue;
+            if (stopped) return;
+            if (isIgnored(path) || readErrors.has(path)) continue;
             const baselineHash = liveBaseline[path]?.hash;
             const local = localBytes.get(path);
+            if (pending.has(path)) {
+                // our own upload never made it last time
+                if (local && baselineHash === "") transfers.push(uploadSnapshot(path, entryAt(path)!, local));
+                continue;
+            }
             const remote = remotes.get(path);
             const hasBaseline = baselineHash !== undefined;
             const localHash = local ? hashBytes(local) : MISSING;
@@ -1043,6 +1303,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 continue;
             }
             if (hasBaseline && local && !remote) {
+                if (liveBaseline[path].unconfirmed) { keepLocalAndUpload(path, local); continue; }
                 if (localHash !== baselineHash) await saveConflictCopy(path, local);
                 delete liveBaseline[path];
                 await deleteFromDisk(path);
@@ -1055,6 +1316,9 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             await saveConflictCopy(path, local!);
             acceptRemote(path, remote!);
         }
+
+        if (stopped) return;
+        if (adds.length > 0) addToTree(adds);
 
         const mine = myClientIds(context, jam.jamId);
         mine.delete(tree.clientID);
@@ -1075,6 +1339,9 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
 
         catchup.clear();
         await Promise.all(transfers);
+        if (stopped) return;
+        await loadJamConfig();
+        for (const path of paths.keys()) if (isGitignoreFile(path)) await loadGitignore(parentDir(path));
         await flushBaselineNow();
         if (conflicts > 0) {
             vscode.window.showWarningMessage(
@@ -1089,7 +1356,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
 
         for (const editor of vscode.window.visibleTextEditors) {
             const path = relPath(editor.document.uri);
-            if (path) seedFromEditor(path, editor.document.getText());
+            if (path) void seedFromEditor(path, editor.document);
         }
 
         const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, "**/*"));
@@ -1100,8 +1367,8 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             const path = relPath(uri);
             if (!path) return;
 
-            if (path === "jam.json") await loadJamConfig();
-            if (path === ".gitignore") await loadGitignore();
+            await reloadRules(path);
+            await loadGitignoresAbove(path);
             if (isIgnored(path) || applyingDisk.has(path) || isRenaming(path)) return;
 
             const entry = entryAt(path);
@@ -1122,7 +1389,14 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 return;
             }
 
-            if (vscode.window.visibleTextEditors.some((e) => relPath(e.document.uri) === path)) return;
+            // open files report their own changes, and our own writes aren't news
+            if (openDocument(path) || syncing.has(entry.id) || entryAt(path)?.id !== entry.id) return;
+            if (hashBytes(bytes) === writtenHash.get(path)) return;
+            writtenHash.delete(path);
+            if (isBinaryContent(bytes) || !isUtf8(bytes, true)) {
+                addToTree([[path, bytes]]);
+                return;
+            }
             const text = decoder.decode(bytes);
             const { ydoc, ytext } = getDoc(entry.id);
             if (ytext.toString() !== text) {
@@ -1132,6 +1406,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
 
         watcher.onDidDelete((uri) => {
             const path = relPath(uri);
+            if (path) void reloadRules(path);
             if (!path || applyingDisk.has(path) || isRenaming(path)) return;
             removeFromTree(path);
         });
@@ -1158,27 +1433,30 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             }),
             vscode.workspace.onDidOpenTextDocument((doc) => {
                 const path = relPath(doc.uri);
-                if (path) seedFromEditor(path, doc.getText());
+                if (path) void seedFromEditor(path, doc);
             }),
             vscode.workspace.onDidChangeTextDocument((e) => {
                 const path = relPath(e.document.uri);
-                if (!path || isIgnored(path) || applying.get(path) || isRenaming(path)) return;
+                if (!path || isIgnored(path) || isRenaming(path)) return;
                 const entry = entryAt(path);
                 if (!entry) {
-                    seedFromEditor(path, e.document.getText());
+                    void seedFromEditor(path, e.document);
                     return;
                 }
                 if (entry.kind === "snapshot") return;
-                const { ydoc, ytext } = getDoc(entry.id);
-                ydoc.transact(() => {
-                    for (const change of e.contentChanges) {
-                        if (change.rangeLength > 0) ytext.delete(change.rangeOffset, change.rangeLength);
-                        if (change.text) ytext.insert(change.rangeOffset, change.text);
-                    }
-                }, editSource(e));
-                scheduleSave(path);
+                if (takeLocalChange(entry.id, e)) scheduleSave(path);
             }),
         );
+
+        // anything typed while we were still joining
+        for (const doc of vscode.workspace.textDocuments) {
+            const path = relPath(doc.uri);
+            const entry = path && doc.isDirty && !isIgnored(path) ? entryAt(path) : undefined;
+            if (!path || entry?.kind !== "live" || syncing.has(entry.id)) continue;
+            const { ydoc, ytext } = getDoc(entry.id);
+            ydoc.transact(() => replaceText(ytext, doc.getText()), "tool");
+            scheduleSave(path);
+        }
     }
 
     ws.addEventListener("message", (e) => {
@@ -1191,6 +1469,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
 
         if (msg.type === "pong") {
             answered = true;
+            confirmBaseline();
             return;
         }
 
@@ -1198,7 +1477,15 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             hooks.onConnection("connected");
             if (!reconciled) {
                 reconciled = true;
-                queueDiskWork(async () => { await reconcile(); await startWatching(); });
+                queueDiskWork(async () => {
+                    try {
+                        await reconcile();
+                        await startWatching();
+                    } catch (err) {
+                        console.error("jamboree: couldn't finish syncing", err);
+                        vscode.window.showErrorMessage(`jamboree: something went wrong while syncing "${jam.name}", so changes aren't syncing. Reload the window to try again. (${err})`);
+                    }
+                });
             }
             return;
         }
@@ -1220,6 +1507,11 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         if (msg.type === "error") {
             if (msg.code === "no_such_jam") hooks.onJamGone("deleted");
             else if (msg.code === "not_a_member") hooks.onJamGone("not_member");
+            else if (msg.code === "unauthorized") {
+                shutdown();
+                ws.close();
+                hooks.onUnauthorized();
+            }
             else if (msg.code === "outdated") {
                 shutdown();
                 ws.close();
@@ -1253,8 +1545,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         }
 
         if (msg.type === "update") {
-            const { ydoc } = getDoc(msg.id, undefined, true);
-            Y.applyUpdate(ydoc, new Uint8Array(Buffer.from(msg.update, "base64")), "remote");
+            applyRemote(msg.id, new Uint8Array(Buffer.from(msg.update, "base64")));
         }
 
         if (msg.type === "snapshot") {
@@ -1277,10 +1568,11 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         if (stopped) return;
         shutdown();
         hooks.onConnection("disconnected");
+        if (hooks.quiet) return;
         const message = opened
-            ? `jamboree: lost connection to "${jam.name}". Edits you make now will sync when you reconnect.`
+            ? `jamboree: lost connection to "${jam.name}". Trying to reconnect. Edits you make now will sync once you're back.`
             : `jamboree: couldn't reach the server at ${serverUrl()}`;
-        vscode.window.showWarningMessage(message, "Reconnect").then((pick) => {
+        vscode.window.showWarningMessage(message, "Reconnect Now").then((pick) => {
             if (pick) vscode.commands.executeCommand("jamboree.reconnect");
         });
     });
@@ -1532,7 +1824,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
                 return;
             case "createJam": return this.actions.createJam(msg.where);
             case "joinJam": {
-                const result = await this.actions.joinJam(msg.code);
+                const result = await this.actions.joinJam(msg.code).catch((err) => ({ ok: false, error: `Couldn't join (${err}).` }));
                 post({ type: "joinResult", ...result });
                 return;
             }
@@ -1716,8 +2008,10 @@ export function activate(context: vscode.ExtensionContext) {
         return context.globalState.get<Record<string, JamBinding>>(BINDINGS_KEY, {});
     }
 
-    function setBinding(folderPath: string, binding: JamBinding | null) {
+    async function setBinding(folderPath: string, binding: JamBinding | null) {
         const all = { ...getBindings() };
+        // what we last synced only says something about the folder it was synced in
+        if (binding && all[pathKey(folderPath)]?.jamId !== binding.jamId) await setBaseline(context, binding.jamId, {});
         if (binding) all[pathKey(folderPath)] = binding;
         else delete all[pathKey(folderPath)];
         return context.globalState.update(BINDINGS_KEY, all);
@@ -1746,7 +2040,20 @@ export function activate(context: vscode.ExtensionContext) {
         return ok === "Join Anyway";
     }
 
-    async function begin(f: vscode.WorkspaceFolder, binding: JamBinding) {
+    let retryTimer: NodeJS.Timeout | undefined;
+    let retries = 0;
+    function retrySoon(binding: JamBinding) {
+        clearTimeout(retryTimer);
+        const delay = Math.min(30_000, 1000 * 2 ** retries++);
+        retryTimer = setTimeout(() => {
+            if (current === binding && connection === "disconnected") void reconnect(true);
+        }, delay);
+    }
+
+    async function begin(f: vscode.WorkspaceFolder, binding: JamBinding, quiet = false) {
+        session?.dispose();
+        session = null;
+        clearTimeout(retryTimer);
         current = binding;
         connection = "connecting";
         connectedAt = null;
@@ -1765,13 +2072,25 @@ export function activate(context: vscode.ExtensionContext) {
         try {
             me = await getIdentity();
         } catch {
+            if (current !== binding) return;
             connection = "disconnected";
             changed();
+            retrySoon(binding);
             return;
         }
         if (current !== binding) return;
 
         session = startSync(f, binding, context, me.token, {
+            quiet,
+            onUnauthorized: () => {
+                if (current !== binding) return;
+                identityPromise = null;
+                session = null;
+                connection = "disconnected";
+                online = [];
+                changed();
+                retrySoon(binding);
+            },
             onJamGone: (reason) => {
                 session?.dispose();
                 session = null;
@@ -1796,6 +2115,7 @@ export function activate(context: vscode.ExtensionContext) {
             onConnection: (state) => {
                 if (current !== binding) return;
                 connection = state;
+                if (state === "connected") retries = 0;
                 if (state === "connected" && connectedAt === null) connectedAt = Date.now();
                 if (state === "connected" && pendingAnnounce) {
                     const action = pendingAnnounce;
@@ -1806,6 +2126,7 @@ export function activate(context: vscode.ExtensionContext) {
                 if (state === "disconnected") {
                     online = [];
                     session = null;
+                    retrySoon(binding);
                 }
                 changed();
             },
@@ -1817,19 +2138,20 @@ export function activate(context: vscode.ExtensionContext) {
         });
     }
 
-    async function reconnect() {
+    async function reconnect(quiet = false) {
         if (!identity) {
             try {
                 await getIdentity();
             } catch {
-                vscode.window.showErrorMessage(`jamboree: still can't reach the server at ${serverUrl()}`);
+                if (!quiet) vscode.window.showErrorMessage(`jamboree: still can't reach the server at ${serverUrl()}`);
+                if (current) retrySoon(current);
                 return;
             }
         }
         if (current && folder && connection === "disconnected") {
             session?.dispose();
             session = null;
-            await begin(folder, current);
+            await begin(folder, current, quiet);
         }
         void refreshJams();
     }
@@ -1939,7 +2261,9 @@ export function activate(context: vscode.ExtensionContext) {
     }
 
     async function joinByCode(rawCode: string, switching = false): Promise<{ ok: boolean; error: string | null }> {
-        const code = rawCode.trim();
+        // takes a code with or without its dash, or a whole invite link
+        const parts = /([a-z0-9]{4})-?([a-z0-9]{4})[/?#]*$/.exec(rawCode.trim().toLowerCase());
+        const code = parts ? `${parts[1]}-${parts[2]}` : rawCode.trim();
         if (current && !switching) return { ok: false, error: `You're already in "${current.name}". Leave it first.` };
 
         let res: Response;
@@ -1960,6 +2284,7 @@ export function activate(context: vscode.ExtensionContext) {
             await switchToJam({ uri: vscode.Uri.file(bound), isNew: false }, binding, "joined");
             return { ok: true, error: null };
         }
+        if (bound) await setBinding(bound, null);
 
         const target = await chooseJamFolder(jam.name, "join");
         if (!target) return { ok: false, error: null };
@@ -2073,6 +2398,10 @@ export function activate(context: vscode.ExtensionContext) {
 
         const target = await chooseJamFolder(jam.name, "join");
         if (!target) return;
+        if (current && folder && pathKey(target.uri.fsPath) === pathKey(folder.uri.fsPath)) {
+            vscode.window.showErrorMessage(`jamboree: that folder is already syncing "${current.name}". Pick a different one.`);
+            return;
+        }
         if (!target.isNew && !await confirmFolderShare(target.uri, folderLabel(target.uri), jam.name)) return;
         await switchToJam(target, binding, "joined");
     }
@@ -2253,7 +2582,7 @@ export function activate(context: vscode.ExtensionContext) {
 
         vscode.commands.registerCommand("jamboree.editProfile", () => sidebar.revealProfileEditor()),
         vscode.commands.registerCommand("jamboree.showMenu", showMenu),
-        vscode.commands.registerCommand("jamboree.reconnect", reconnect),
+        vscode.commands.registerCommand("jamboree.reconnect", () => reconnect()),
         vscode.commands.registerCommand("jamboree.signInWithGitHub", signInWithGitHub),
         vscode.commands.registerCommand("jamboree.signOut", signOut),
 
@@ -2263,7 +2592,12 @@ export function activate(context: vscode.ExtensionContext) {
                 .then((pick) => { if (pick) vscode.commands.executeCommand("workbench.action.reloadWindow"); });
         }),
 
-        { dispose: () => session?.dispose() },
+        // another window signed in, out, or made the guest first
+        context.secrets.onDidChange(async (e) => {
+            if (e.key === tokenKey() && await context.secrets.get(tokenKey()) !== identity?.token) identityPromise = null;
+        }),
+
+        { dispose: () => { clearTimeout(retryTimer); session?.dispose(); } },
     );
 
     changed();

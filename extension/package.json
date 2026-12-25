@@ -9,7 +9,7 @@
         "url": "https://github.com/rip-super/jamboree"
     },
     "icon": "media/icon.png",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "engines": {
         "vscode": "^1.138.0"
     },

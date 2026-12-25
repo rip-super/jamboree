@@ -111,6 +111,11 @@
                 "category": "Jamboree"
             },
             {
+                "command": "jamboree.followMember",
+                "title": "Follow Member",
+                "category": "Jamboree"
+            },
+            {
                 "command": "jamboree.manageMembers",
                 "title": "Manage Members",
                 "category": "Jamboree"
@@ -233,6 +238,10 @@
                 },
                 {
                     "command": "jamboree.leaveJam",
+                    "when": "jamboree.inJam"
+                },
+                {
+                    "command": "jamboree.followMember",
                     "when": "jamboree.inJam"
                 },
                 {

@@ -255,9 +255,8 @@ code,
     white-space: nowrap;
 }
 
-.person-manage {
+.person-action {
     flex: none;
-    margin-left: auto;
 }
 
 .person.is-offline .avatar {

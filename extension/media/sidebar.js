@@ -232,7 +232,8 @@
                 <span class="person-name">${esc(u.name)}</span>
                 <span class="person-about muted small">${esc(about)}</span>
                 <span class="person-file muted small" data-file-of="${esc(u.id)}"></span>
-                ${isOwner && u.id !== state.me?.id ? `<button class="btn-link small person-manage" data-action="manageMembers" data-user="${esc(u.id)}" aria-label="Manage ${esc(u.name)}">Manage</button>` : ""}
+                ${isOnline && u.id !== state.me?.id ? `<button id="follow-${esc(u.id)}" class="btn-link small person-action" data-action="follow" data-user="${state.following === u.id ? "" : esc(u.id)}" aria-label="${state.following === u.id ? "Stop following" : "Follow"} ${esc(u.name)}">${state.following === u.id ? "Stop following" : "Follow"}</button>` : ""}
+                ${isOwner && u.id !== state.me?.id ? `<button class="btn-link small person-action" data-action="manageMembers" data-user="${esc(u.id)}" aria-label="Manage ${esc(u.name)}">Manage</button>` : ""}
             </li>`;
         };
         const people = [
@@ -478,6 +479,9 @@
                 return;
             case "openJam":
                 vscode.postMessage({ type: "openJam", jamId: btn.dataset.jam });
+                return;
+            case "follow":
+                vscode.postMessage({ type: "follow", userId: btn.dataset.user || null });
                 return;
             case "manageMembers":
                 vscode.postMessage({ type: "manageMembers", userId: btn.dataset.user });

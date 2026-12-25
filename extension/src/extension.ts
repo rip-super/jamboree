@@ -530,7 +530,7 @@ function showWarning(message: string, first?: vscode.MessageOptions | string, ..
     return vscode.window.showWarningMessage(withoutLinks(message), first ?? {}, ...buttons);
 }
 
-interface FriendCursor { client: number; userId: string; file: string; anchor?: string; head?: string; movedAt: number };
+interface FriendCursor { client: number; userId: string; file: string; anchor?: string; head?: string; following?: string; movedAt: number };
 interface CursorMarks {
     look: string;
     caret: vscode.TextEditorDecorationType;
@@ -566,6 +566,7 @@ function sleep(ms: number): Promise<void> {
 
 interface SyncSession extends vscode.Disposable {
     undo(editor: vscode.TextEditor, redo: boolean): Promise<boolean>;
+    follow(userId: string | null): void;
 }
 
 interface SyncHooks {
@@ -577,6 +578,7 @@ interface SyncHooks {
     onConnection(state: Connection): void;
     onPresence(online: OnlineUser[], members: Member[], jam?: Omit<JamBinding, "jamId">): void;
     onFiles(files: Record<string, string>): void;
+    onFollowing(userId: string | null): void;
 }
 
 // #endregion
@@ -1274,7 +1276,91 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 const person = people.get(friend.userId);
                 if (person && (readOnly || !syncing.has(friend.file))) drawFriend(friend, marksFor(friend, person));
             }
+            void keepUp();
         }, CURSOR_DRAW_MS);
+    }
+
+    let followed: { userId: string; file: string | null; opened: boolean; inView: boolean; topLine: number } | null = null;
+
+    function follow(userId: string | null) {
+        followed = userId ? { userId, file: null, opened: false, inView: false, topLine: 0 } : null;
+        hooks.onFollowing(userId);
+        sendCursorSoon();
+        drawFriendsSoon();
+    }
+
+    function latestCursor(userId: string): FriendCursor | undefined {
+        return friends.filter((friend) => friend.userId === userId).sort((a, b) => b.movedAt - a.movedAt)[0];
+    }
+
+    function leader(): FriendCursor | undefined {
+        const seen = new Set<string>();
+        let friend = followed ? latestCursor(followed.userId) : undefined;
+        while (friend?.following) {
+            if (seen.has(friend.userId)) return undefined;
+            seen.add(friend.userId);
+            friend = latestCursor(friend.following);
+        }
+        return friend;
+    }
+
+    function activeFile(): string | undefined {
+        const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input as { uri?: vscode.Uri } | undefined;
+        const path = input?.uri ? relPath(input.uri) : null;
+        return path ? entryAt(path)?.id : undefined;
+    }
+
+    async function keepUp() {
+        const friend = leader();
+        const path = friend && pathOfId.get(friend.file);
+        const uri = path ? jamUri(path) : null;
+        if (!followed || !friend || !uri) return;
+
+        if (followed.file !== friend.file) {
+            const following = followed;
+            if (!await pathExists(uri)) {
+                setTimeout(drawFriendsSoon, 500);
+                return;
+            }
+            if (stopped || followed !== following || following.file === friend.file) return;
+            Object.assign(following, { file: friend.file, opened: false, inView: false });
+            if (activeFile() !== friend.file) {
+                try { await vscode.commands.executeCommand("vscode.open", uri, { preserveFocus: true, preview: true }); } catch { }
+                drawFriendsSoon();
+                return;
+            }
+        }
+
+        if (activeFile() === friend.file) followed.opened = true;
+        const editor = vscode.window.activeTextEditor;
+        const head = locate(friend.file, friend.head);
+        if (!editor || !head || relPath(editor.document.uri) !== path || (syncing.has(friend.file) && !readOnly)) return;
+        if (noteView(editor, head)) return;
+        followed.inView = false;
+        editor.revealRange(new vscode.Range(head, head), vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+    }
+
+    function noteView(editor: vscode.TextEditor, head: vscode.Position): boolean {
+        const visible = editor.visibleRanges.some((range) => range.start.line <= head.line && head.line <= range.end.line);
+        if (followed && visible) {
+            followed.inView = true;
+            followed.topLine = editor.visibleRanges[0].start.line;
+        }
+        return visible;
+    }
+
+    function stopIfScrolledAway(editor: vscode.TextEditor) {
+        const friend = leader();
+        if (!followed || !friend || friend.file !== followed.file || editor !== vscode.window.activeTextEditor) return;
+        const head = locate(friend.file, friend.head);
+        if (!head || noteView(editor, head)) return;
+        if (followed.inView && editor.visibleRanges[0]?.start.line !== followed.topLine) follow(null);
+    }
+
+    function stopIfSwitchedFile() {
+        if (!followed?.file) return;
+        if (activeFile() === followed.file) followed.opened = true;
+        else if (followed.opened && pathOfId.has(followed.file)) follow(null);
     }
 
     function myCursor(): { file: string | null; anchor?: string; head?: string } {
@@ -1300,7 +1386,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         iMoved ||= moved;
         cursorTimer ??= setTimeout(() => {
             cursorTimer = undefined;
-            const cursor = myCursor();
+            const cursor = { ...myCursor(), following: followed?.userId };
             const now = JSON.stringify(cursor);
             if (now === lastCursor && !iMoved) return;
             iMoved = false;
@@ -1311,8 +1397,13 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
 
     disposables.push(
         vscode.window.onDidChangeTextEditorSelection((e) => {
-            if (e.textEditor === vscode.window.activeTextEditor) sendCursorSoon(e.kind !== undefined);
+            if (e.textEditor !== vscode.window.activeTextEditor) return;
+            if (followed && e.kind !== undefined) follow(null);
+            sendCursorSoon(e.kind !== undefined);
         }),
+        vscode.window.onDidChangeTextEditorVisibleRanges((e) => stopIfScrolledAway(e.textEditor)),
+        vscode.window.tabGroups.onDidChangeTabs(stopIfSwitchedFile),
+        vscode.window.tabGroups.onDidChangeTabGroups(stopIfSwitchedFile),
         vscode.window.onDidChangeActiveTextEditor(() => sendCursorSoon()),
         vscode.window.onDidChangeVisibleTextEditors(drawFriendsSoon),
         vscode.workspace.onDidChangeTextDocument((e) => { if (relPath(e.document.uri)) drawFriendsSoon(); }),
@@ -1964,6 +2055,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             const everyone: Member[] = msg.members ?? msg.online;
             people = new Map(everyone.map((person) => [person.id, person]));
             hooks.onPresence(msg.online, everyone, msg.jam);
+            if (followed && !msg.online.some((person: OnlineUser) => person.id === followed?.userId)) follow(null);
             drawFriendsSoon();
             return;
         }
@@ -2058,6 +2150,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         clearTimeout(drawTimer);
         clearTimeout(cursorTimer);
         hooks.onFiles({});
+        if (followed) follow(null);
         for (const timer of saveTimers.values()) clearTimeout(timer);
         for (const timer of renaming.values()) clearTimeout(timer);
         for (const timer of settling.values()) clearTimeout(timer);
@@ -2069,6 +2162,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
 
     return {
         undo,
+        follow,
         dispose() {
             shutdown();
             ws.close();
@@ -2102,6 +2196,7 @@ interface StatusInput {
     online: OnlineUser[];
     myId: string | null;
     isViewer: boolean;
+    following: string | undefined;
     serverReachable: boolean;
     now: number;
 }
@@ -2147,7 +2242,7 @@ function statusView(s: StatusInput): StatusView {
     const time = s.connectedAt ? formatDuration(s.now - s.connectedAt) : "<1m";
     const names = s.online.map((u) => (u.id === s.myId ? `${u.name} (you)` : u.name));
     return {
-        text: `$(radio-tower) ${s.jamName}${s.isViewer ? " (viewer)" : ""} · ${count} online · ${time}`,
+        text: `$(radio-tower) ${s.jamName}${s.isViewer ? " (viewer)" : ""} · ${count} online · ${time}${s.following ? ` · following ${s.following}` : ""}`,
         tooltip: `${s.jamName}\nOnline: ${names.join(", ") || "just you"}\nYou've been in this jam for ${time}`,
         command: "jamboree.sidebar.focus",
         warning: false,
@@ -2216,6 +2311,7 @@ interface SidebarState {
     online: OnlineUser[];
     members: Member[];
     files: Record<string, string>;
+    following: string | null;
     myJams: MyJam[] | null;
     pictures: Record<string, string>;
     colors: string[];
@@ -2226,6 +2322,7 @@ interface SidebarActions {
     createJam(where?: "here" | "other"): Promise<void>;
     joinJam(code: string): Promise<{ ok: boolean; error: string | null }>;
     leaveJam(): Promise<void>;
+    follow(userId: string | null): void;
     manageMembers(userId?: string): Promise<void>;
     renameJam(): Promise<void>;
     deleteJam(): Promise<void>;
@@ -2249,6 +2346,7 @@ type Incoming =
     | { type: "createJam"; where?: "here" | "other" }
     | { type: "joinJam"; code: string }
     | { type: "leaveJam" }
+    | { type: "follow"; userId: string | null }
     | { type: "manageMembers"; userId?: string }
     | { type: "renameJam" }
     | { type: "deleteJam" }
@@ -2328,6 +2426,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
                 return;
             }
             case "leaveJam": return this.actions.leaveJam();
+            case "follow": return this.actions.follow(msg.userId);
             case "manageMembers": return this.actions.manageMembers(msg.userId);
             case "renameJam": return this.actions.renameJam();
             case "deleteJam": return this.actions.deleteJam();
@@ -2391,6 +2490,7 @@ export function activate(context: vscode.ExtensionContext) {
     let online: OnlineUser[] = [];
     let members: Member[] = [];
     let files: Record<string, string> = {};
+    let following: string | null = null;
     const filesChanged = new vscode.EventEmitter<undefined>();
     let leaving = false;
     let myJams: MyJam[] | null = null;
@@ -2453,6 +2553,7 @@ export function activate(context: vscode.ExtensionContext) {
             online,
             members,
             files,
+            following,
             myJams,
             pictures: picturesFor([identity?.picture, ...members.map((u) => u.picture)]),
             colors: COLORS,
@@ -2464,6 +2565,7 @@ export function activate(context: vscode.ExtensionContext) {
         createJam: (where) => createJam(where),
         joinJam: (code) => joinByCode(code),
         leaveJam: () => leaveJam(),
+        follow: (userId) => session?.follow(userId),
         manageMembers: (userId) => manageMembers(userId),
         renameJam: () => renameJam(),
         deleteJam: () => deleteJam(),
@@ -2489,6 +2591,7 @@ export function activate(context: vscode.ExtensionContext) {
         online,
         myId: identity?.userId ?? null,
         isViewer: myRole() === "viewer",
+        following: members.find((m) => m.id === following)?.name,
         serverReachable,
     }));
 
@@ -2708,6 +2811,11 @@ export function activate(context: vscode.ExtensionContext) {
                 files = now;
                 sidebar.showFiles(files);
                 filesChanged.fire(undefined);
+            },
+            onFollowing: (userId) => {
+                if (current !== binding) return;
+                following = userId;
+                changed();
             },
         });
     }
@@ -2942,6 +3050,20 @@ export function activate(context: vscode.ExtensionContext) {
             showError(`jamboree: couldn't reach the server at ${serverUrl()}`);
         }
         return null;
+    }
+
+    async function followMember() {
+        const others = online.filter((u) => u.id !== identity?.userId && u.id !== following);
+        const leading = online.find((u) => u.id === following);
+        if (others.length === 0 && !leading) {
+            showInfo("jamboree: nobody else is online to follow");
+            return;
+        }
+        const pick = await vscode.window.showQuickPick([
+            ...(leading ? [{ label: `$(circle-slash) Stop following ${leading.name}`, description: "", userId: null }] : []),
+            ...others.map((u) => ({ label: u.name, description: files[u.id], userId: u.id })),
+        ], { title: "Follow a member" });
+        if (pick) session?.follow(pick.userId);
     }
 
     async function manageMembers(userId?: string) {
@@ -3314,6 +3436,7 @@ export function activate(context: vscode.ExtensionContext) {
         }),
 
         vscode.commands.registerCommand("jamboree.leaveJam", leaveJam),
+        vscode.commands.registerCommand("jamboree.followMember", followMember),
         vscode.commands.registerCommand("jamboree.manageMembers", () => manageMembers()),
         vscode.commands.registerCommand("jamboree.renameJam", renameJam),
         vscode.commands.registerCommand("jamboree.deleteJam", deleteJam),

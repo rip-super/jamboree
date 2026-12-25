@@ -906,9 +906,10 @@ function broadcastPresence(jamId: string) {
     for (const p of room.peers) p.send(msg);
 }
 
-interface Cursor { client: number; file: string | null; anchor?: string; head?: string; movedAt: number };
+interface Cursor { client: number; file: string | null; anchor?: string; head?: string; following?: string; movedAt: number };
 const connectionCursor = new Map<object, Cursor>();
 const CURSOR_BATCH_MS = 50;
+const USER_ID = /^[0-9a-f]{16}$/;
 const RELATIVE_POSITION = /^[A-Za-z0-9+/]{1,100}={0,2}$/;
 
 function broadcastCursors(jamId: string) {
@@ -1568,6 +1569,7 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
         cursor.file = room.files.has(msg.file) ? msg.file : null;
         cursor.anchor = located ? msg.anchor : undefined;
         cursor.head = located ? msg.head : undefined;
+        cursor.following = typeof msg.following === "string" && USER_ID.test(msg.following) ? msg.following : undefined;
         cursor.movedAt = Date.now();
         broadcastCursors(jamId);
         return;

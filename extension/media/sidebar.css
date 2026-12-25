@@ -242,6 +242,11 @@ code,
     flex: none;
 }
 
+.person-manage {
+    flex: none;
+    margin-left: auto;
+}
+
 .person.is-offline .avatar {
     opacity: 0.45;
 }

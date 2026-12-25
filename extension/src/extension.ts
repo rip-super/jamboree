@@ -226,6 +226,7 @@ interface JamBinding {
     jamId: string;
     name: string;
     inviteCode: string;
+    locked?: boolean;
 }
 
 interface OnlineUser {
@@ -464,10 +465,10 @@ interface SyncSession extends vscode.Disposable {
 interface SyncHooks {
     quiet: boolean;
     onUnauthorized(): void;
-    onJamGone(reason: "deleted" | "not_member"): void,
+    onJamGone(reason: "deleted" | "not_member" | "banned"): void,
     onOutdated(): void;
     onConnection(state: Connection): void;
-    onPresence(online: OnlineUser[], members: Member[]): void;
+    onPresence(online: OnlineUser[], members: Member[], jam?: Omit<JamBinding, "jamId">): void;
 }
 
 // #endregion
@@ -1625,13 +1626,13 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         }
 
         if (msg.type === "presence") {
-            hooks.onPresence(msg.online, msg.members ?? msg.online);
+            hooks.onPresence(msg.online, msg.members ?? msg.online, msg.jam);
             return;
         }
 
         if (msg.type === "error") {
             if (msg.code === "no_such_jam") hooks.onJamGone("deleted");
-            else if (msg.code === "not_a_member") hooks.onJamGone("not_member");
+            else if (msg.code === "not_a_member") hooks.onJamGone(msg.banned ? "banned" : "not_member");
             else if (msg.code === "unauthorized") {
                 shutdown();
                 ws.close();
@@ -1856,7 +1857,8 @@ interface SidebarState {
     serverReachable: boolean;
     serverUrl: string;
     folderName: string | null;
-    jam: { jamId: string; name: string; inviteCode: string } | null;
+    jam: JamBinding | null;
+    isOwner: boolean;
     connection: Connection;
     connectedAt: number | null;
     online: OnlineUser[];
@@ -1871,6 +1873,9 @@ interface SidebarActions {
     createJam(where?: "here" | "other"): Promise<void>;
     joinJam(code: string): Promise<{ ok: boolean; error: string | null }>;
     leaveJam(): Promise<void>;
+    manageMembers(userId?: string): Promise<void>;
+    toggleLock(): Promise<void>;
+    newInviteCode(): Promise<void>;
     copyInviteCode(): Promise<void>;
     copyInviteLink(): Promise<void>;
     openJam(jamId: string): Promise<void>;
@@ -1888,6 +1893,9 @@ type Incoming =
     | { type: "createJam"; where?: "here" | "other" }
     | { type: "joinJam"; code: string }
     | { type: "leaveJam" }
+    | { type: "manageMembers"; userId?: string }
+    | { type: "toggleLock" }
+    | { type: "newInviteCode" }
     | { type: "copyInviteCode" }
     | { type: "copyInviteLink" }
     | { type: "openJam"; jamId: string }
@@ -1957,6 +1965,9 @@ class SidebarProvider implements vscode.WebviewViewProvider {
                 return;
             }
             case "leaveJam": return this.actions.leaveJam();
+            case "manageMembers": return this.actions.manageMembers(msg.userId);
+            case "toggleLock": return this.actions.toggleLock();
+            case "newInviteCode": return this.actions.newInviteCode();
             case "copyInviteCode": return this.actions.copyInviteCode();
             case "copyInviteLink": return this.actions.copyInviteLink();
             case "openJam": return this.actions.openJam(msg.jamId);
@@ -2053,13 +2064,18 @@ export function activate(context: vscode.ExtensionContext) {
         }
     }
 
+    function isOwner(): boolean {
+        return !!current && members.find((m) => m.id === identity?.userId)?.role === "owner";
+    }
+
     function sidebarState(): SidebarState {
         return {
             me: identity ? { id: identity.userId, name: identity.name, color: identity.color, avatar: identity.avatar, picture: identity.picture, github: identity.github } : null,
             serverReachable,
             serverUrl: serverUrl(),
             folderName: folder?.name ?? null,
-            jam: current ? { jamId: current.jamId, name: current.name, inviteCode: current.inviteCode } : null,
+            jam: current,
+            isOwner: isOwner(),
             connection,
             connectedAt,
             online,
@@ -2075,6 +2091,9 @@ export function activate(context: vscode.ExtensionContext) {
         createJam: (where) => createJam(where),
         joinJam: (code) => joinByCode(code),
         leaveJam: () => leaveJam(),
+        manageMembers: (userId) => manageMembers(userId),
+        toggleLock: () => toggleLock(),
+        newInviteCode: () => newInviteCode(),
         copyInviteCode: () => copyInviteCode(),
         copyInviteLink: () => copyInviteLink(),
         openJam: (jamId) => openJam(jamId),
@@ -2100,6 +2119,8 @@ export function activate(context: vscode.ExtensionContext) {
         sidebar.update();
         statusBar.refresh();
         void vscode.commands.executeCommand("setContext", "jamboree.inJam", current !== null);
+        void vscode.commands.executeCommand("setContext", "jamboree.isOwner", isOwner());
+        void vscode.commands.executeCommand("setContext", "jamboree.locked", !!current?.locked);
         void vscode.commands.executeCommand("setContext", "jamboree.githubLinked", !!identity?.github);
     }
 
@@ -2133,6 +2154,11 @@ export function activate(context: vscode.ExtensionContext) {
             headers: { authorization: `Bearer ${me.token}`, "content-type": "application/json" },
             body: body === undefined ? undefined : JSON.stringify(body)
         });
+    }
+
+    async function refusal(res: Response): Promise<string> {
+        const body = await res.json().catch(() => ({})) as { error?: string };
+        return body.error ? body.error.charAt(0).toUpperCase() + body.error.slice(1) + "." : `The server refused (${res.status}).`;
     }
 
     function getBindings(): Record<string, JamBinding> {
@@ -2237,6 +2263,8 @@ export function activate(context: vscode.ExtensionContext) {
                 void refreshJams();
                 vscode.window.showErrorMessage(reason === "deleted"
                     ? `jamboree: "${binding.name}" no longer exists on the server, so you've been disconnected. Your files are untouched.`
+                    : reason === "banned"
+                    ? `jamboree: you've been banned from "${binding.name}", so you've been disconnected. Your files are untouched.`
                     : `jamboree: you're not a member of "${binding.name}" anymore, so you've been disconnected. Your files are untouched. Ask for a new invite to rejoin.`);
             },
             onOutdated: () => {
@@ -2265,8 +2293,12 @@ export function activate(context: vscode.ExtensionContext) {
                 }
                 changed();
             },
-            onPresence: (users, everyone) => {
+            onPresence: (users, everyone, jam) => {
                 if (current !== binding) return;
+                if (jam && (jam.name !== binding.name || jam.inviteCode !== binding.inviteCode || jam.locked !== binding.locked)) {
+                    Object.assign(binding, jam);
+                    void setBinding(f.uri.fsPath, binding);
+                }
                 online = users;
                 members = everyone;
                 changed();
@@ -2412,9 +2444,8 @@ export function activate(context: vscode.ExtensionContext) {
             return { ok: false, error: `Couldn't reach the server at ${serverUrl()}.` };
         }
         if (res.status === 404) return { ok: false, error: "No jam has that invite code. Check it and try again." };
-        if (res.status === 403) return { ok: false, error: "That jam is full." };
         if (res.status === 429) return { ok: false, error: "Too many join attempts. Wait a few minutes and try again." };
-        if (!res.ok) return { ok: false, error: `The server refused (${res.status}).` };
+        if (!res.ok) return { ok: false, error: await refusal(res) };
         const jam = await res.json() as { jamId: string; name: string; inviteCode?: string };
         const binding: JamBinding = { jamId: jam.jamId, name: jam.name, inviteCode: jam.inviteCode ?? code };
         void refreshJams();
@@ -2453,8 +2484,7 @@ export function activate(context: vscode.ExtensionContext) {
             return;
         }
         const jam = current;
-        const owner = members.find((m) => m.id === identity?.userId)?.role === "owner";
-        const pick = owner
+        const pick = isOwner()
             ? await vscode.window.showWarningMessage(
                 `You own "${jam.name}", so you can't leave it. Disconnect this folder instead?`,
                 { modal: true, detail: "Your files stay here, they just stop syncing. You can open the jam again from Your jams." },
@@ -2491,6 +2521,83 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.window.showInformationMessage(pick === "Leave Jam"
             ? `jamboree: left "${jam.name}". Your files are still here, they just aren't syncing anymore.`
             : `jamboree: disconnected from "${jam.name}". Your files are still here, and you can open it again from Your jams.`);
+    }
+
+    async function ownerRequest(method: string, path: string, body?: unknown): Promise<Response | null> {
+        if (!current || !isOwner()) {
+            vscode.window.showErrorMessage("jamboree: only the jam's owner can do that");
+            return null;
+        }
+        try {
+            const res = await api(method, `/jams/${current.jamId}${path}`, body);
+            if (res.ok) return res;
+            vscode.window.showErrorMessage(`jamboree: that didn't work. ${await refusal(res)}`);
+        } catch {
+            vscode.window.showErrorMessage(`jamboree: couldn't reach the server at ${serverUrl()}`);
+        }
+        return null;
+    }
+
+    async function manageMembers(userId?: string) {
+        const others = members.filter((m) => m.id !== identity?.userId);
+        let member = others.find((m) => m.id === userId);
+        if (!member) {
+            const pick = await vscode.window.showQuickPick(
+                [...others.map((m) => ({ label: m.name, description: m.role, member: m })), { label: "$(circle-slash) Banned people…", member: undefined }],
+                { title: "Manage members" },
+            );
+            if (!pick) return;
+            if (!pick.member) return manageBans();
+            member = pick.member;
+        }
+
+        const { id, name } = member;
+        const action = await vscode.window.showQuickPick([
+            { label: "$(sign-out) Kick", detail: "Removes them. They can come back with an invite code.", ban: false },
+            { label: "$(circle-slash) Ban", detail: "Removes them, and invite codes won't work for them anymore.", ban: true },
+        ], { title: name });
+        if (!action || !await ownerRequest("DELETE", `/members/${id}${action.ban ? "?ban=1" : ""}`)) return;
+
+        const pick = await vscode.window.showInformationMessage(action.ban
+            ? `jamboree: banned ${name}. They could still come back as a new guest, so you might want a new invite code too.`
+            : `jamboree: kicked ${name}. The old invite code still works for them unless you make a new one.`, "New Invite Code");
+        if (pick) await newInviteCode();
+    }
+
+    async function manageBans() {
+        const res = await ownerRequest("GET", "/bans");
+        if (!res) return;
+        const banned = await res.json() as { id: string; name: string }[];
+        if (!banned.length) {
+            vscode.window.showInformationMessage("jamboree: nobody is banned from this jam");
+            return;
+        }
+        const pick = await vscode.window.showQuickPick(banned.map((b) => ({ label: b.name, id: b.id })), { title: "Pick someone to unban" });
+        if (pick && await ownerRequest("DELETE", `/bans/${pick.id}`)) {
+            vscode.window.showInformationMessage(`jamboree: unbanned ${pick.label}. They can join again with an invite code.`);
+        }
+    }
+
+    async function toggleLock() {
+        const locked = !current?.locked;
+        if (!await ownerRequest("PATCH", "", { locked })) return;
+        vscode.window.showInformationMessage(locked
+            ? "jamboree: locked the jam. Nobody new can join until you unlock it."
+            : "jamboree: unlocked the jam. Invites work again.");
+    }
+
+    async function newInviteCode() {
+        const ok = await vscode.window.showWarningMessage(
+            "Make a new invite code?",
+            { modal: true, detail: "The old code and link stop working. Everyone already in the jam stays in." },
+            "New Code",
+        );
+        if (ok !== "New Code") return;
+        const res = await ownerRequest("POST", "/invite");
+        if (!res) return;
+        const { inviteCode } = await res.json() as { inviteCode: string };
+        const pick = await vscode.window.showInformationMessage(`jamboree: the new invite code is ${inviteCode}`, "Copy Link", "Copy Code");
+        if (pick) await vscode.env.clipboard.writeText(pick === "Copy Link" ? inviteLink(inviteCode) : inviteCode);
     }
 
     async function copyInviteCode() {
@@ -2592,10 +2699,7 @@ export function activate(context: vscode.ExtensionContext) {
         } catch {
             return `Couldn't reach the server at ${serverUrl()}.`;
         }
-        if (!res.ok) {
-            const body = await res.json().catch(() => ({})) as { error?: string };
-            return body.error ? body.error.charAt(0).toUpperCase() + body.error.slice(1) + "." : `The server refused (${res.status}).`;
-        }
+        if (!res.ok) return refusal(res);
         const user = await res.json() as { name: string; color: string; avatar: string | null; picture: string | null };
         if (identity) identity = { ...identity, name: user.name, color: user.color, avatar: user.avatar, picture: user.picture ?? null };
         changed();
@@ -2739,6 +2843,10 @@ export function activate(context: vscode.ExtensionContext) {
         }),
 
         vscode.commands.registerCommand("jamboree.leaveJam", leaveJam),
+        vscode.commands.registerCommand("jamboree.manageMembers", () => manageMembers()),
+        vscode.commands.registerCommand("jamboree.lockJam", toggleLock),
+        vscode.commands.registerCommand("jamboree.unlockJam", toggleLock),
+        vscode.commands.registerCommand("jamboree.newInviteCode", newInviteCode),
         vscode.commands.registerCommand("jamboree.copyInviteCode", copyInviteCode),
         vscode.commands.registerCommand("jamboree.copyInviteLink", copyInviteLink),
 

@@ -39,6 +39,26 @@
                 "category": "Jamboree"
             },
             {
+                "command": "jamboree.manageMembers",
+                "title": "Manage Members",
+                "category": "Jamboree"
+            },
+            {
+                "command": "jamboree.lockJam",
+                "title": "Lock Jam",
+                "category": "Jamboree"
+            },
+            {
+                "command": "jamboree.unlockJam",
+                "title": "Unlock Jam",
+                "category": "Jamboree"
+            },
+            {
+                "command": "jamboree.newInviteCode",
+                "title": "New Invite Code",
+                "category": "Jamboree"
+            },
+            {
                 "command": "jamboree.copyInviteLink",
                 "title": "Copy Invite Link",
                 "category": "Jamboree"
@@ -127,6 +147,22 @@
                 {
                     "command": "jamboree.leaveJam",
                     "when": "jamboree.inJam"
+                },
+                {
+                    "command": "jamboree.manageMembers",
+                    "when": "jamboree.inJam && jamboree.isOwner"
+                },
+                {
+                    "command": "jamboree.lockJam",
+                    "when": "jamboree.inJam && jamboree.isOwner && !jamboree.locked"
+                },
+                {
+                    "command": "jamboree.unlockJam",
+                    "when": "jamboree.inJam && jamboree.isOwner && jamboree.locked"
+                },
+                {
+                    "command": "jamboree.newInviteCode",
+                    "when": "jamboree.inJam && jamboree.isOwner"
                 },
                 {
                     "command": "jamboree.copyInviteLink",

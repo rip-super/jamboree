@@ -230,6 +230,7 @@
                 ${avatar(u, "sm")}
                 <span class="person-name">${esc(u.name)}</span>
                 <span class="person-about muted small">${esc(about)}</span>
+                ${state.isOwner && u.id !== state.me?.id ? `<button class="btn-link small person-manage" data-action="manageMembers" data-user="${esc(u.id)}" aria-label="Manage ${esc(u.name)}">Manage</button>` : ""}
             </li>`;
         };
         const people = [
@@ -255,12 +256,18 @@
 
         <section class="section">
             <h3 class="heading">Invite friends</h3>
+            ${jam.locked ? `<p class="muted small">This jam is locked, so nobody new can join.</p>` : `
             <button class="btn btn-block" data-action="copyInviteLink">Copy invite link</button>
             <div class="invite">
                 <code class="code">${esc(jam.inviteCode)}</code>
                 <button class="btn btn-secondary" data-action="copyInviteCode">Copy code</button>
             </div>
-            <p class="muted small">Anyone with the link or code can join and edit.</p>
+            <p class="muted small">Anyone with the link or code can join and edit.</p>`}
+            ${state.isOwner ? `
+            <div class="row">
+                <button class="btn-link small" data-action="toggleLock">${jam.locked ? "Unlock jam" : "Lock jam"}</button>
+                <button class="btn-link small" data-action="newInviteCode">New invite code</button>
+            </div>` : ""}
         </section>
 
         <section class="section">
@@ -457,6 +464,9 @@
                 return;
             case "openJam":
                 vscode.postMessage({ type: "openJam", jamId: btn.dataset.jam });
+                return;
+            case "manageMembers":
+                vscode.postMessage({ type: "manageMembers", userId: btn.dataset.user });
                 return;
             case "createJam":
                 vscode.postMessage({ type: "createJam", where: btn.dataset.where });

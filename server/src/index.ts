@@ -15,7 +15,7 @@ const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
 const db = new Database("jamboree.db");
 db.pragma("journal_mode = WAL");
 
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 backUpBeforeUpgrade();
 
 function backUpBeforeUpgrade() {
@@ -80,12 +80,25 @@ db.exec(`
     )
 `);
 
+if (!(db.prepare("PRAGMA table_info(jams)").all() as { name: string }[]).some((col) => col.name === "locked")) {
+    db.exec("ALTER TABLE jams ADD COLUMN locked INTEGER NOT NULL DEFAULT 0");
+}
+
 db.exec(`
     CREATE TABLE IF NOT EXISTS members (
         jam_id TEXT NOT NULL REFERENCES jams(id),
         user_id TEXT NOT NULL REFERENCES users(id),
         role TEXT NOT NULL,
         joined_at INTEGER NOT NULL,
+        PRIMARY KEY (jam_id, user_id)
+    )
+`);
+
+db.exec(`
+    CREATE TABLE IF NOT EXISTS bans (
+        jam_id TEXT NOT NULL REFERENCES jams(id),
+        user_id TEXT NOT NULL REFERENCES users(id),
+        created_at INTEGER NOT NULL,
         PRIMARY KEY (jam_id, user_id)
     )
 `);
@@ -413,6 +426,16 @@ const membersOf = db.prepare(`
     WHERE m.jam_id = ?
     ORDER BY m.role = 'owner' DESC, m.joined_at
 `);
+const isBanned = db.prepare("SELECT 1 FROM bans WHERE jam_id = ? AND user_id = ?");
+const insertBan = db.prepare("INSERT OR IGNORE INTO bans (jam_id, user_id, created_at) VALUES (?, ?, ?)");
+const removeBan = db.prepare("DELETE FROM bans WHERE jam_id = ? AND user_id = ?");
+const bansOfUser = db.prepare("SELECT jam_id FROM bans WHERE user_id = ?");
+const bansOfJam = db.prepare("SELECT u.id, u.name FROM bans b JOIN users u ON u.id = b.user_id WHERE b.jam_id = ? ORDER BY b.created_at DESC");
+
+const kickMember = db.transaction((jamId: string, userId: string, ban: boolean) => {
+    removeMember.run(jamId, userId);
+    if (ban) insertBan.run(jamId, userId, Date.now());
+});
 
 const mergeUsers = db.transaction((fromId: string, intoId: string) => {
     for (const m of membershipsOf.all(fromId) as { jam_id: string; role: string; joined_at: number }[]) {
@@ -422,6 +445,10 @@ const mergeUsers = db.transaction((fromId: string, intoId: string) => {
     }
     db.prepare("DELETE FROM members WHERE user_id = ?").run(fromId);
     db.prepare("UPDATE jams SET owner_id = ? WHERE owner_id = ?").run(intoId, fromId);
+    db.prepare("INSERT OR IGNORE INTO bans (jam_id, user_id, created_at) SELECT jam_id, ?, created_at FROM bans WHERE user_id = ?").run(intoId, fromId);
+    db.prepare("DELETE FROM bans WHERE user_id = ?").run(fromId);
+    db.prepare("DELETE FROM bans WHERE user_id = ? AND jam_id IN (SELECT id FROM jams WHERE owner_id = ?)").run(intoId, intoId);
+    db.prepare("DELETE FROM members WHERE user_id = ? AND jam_id IN (SELECT jam_id FROM bans WHERE user_id = ?)").run(intoId, intoId);
     db.prepare("UPDATE edit_log SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
     db.prepare("UPDATE sessions SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
     db.prepare("UPDATE clients SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
@@ -440,9 +467,19 @@ function randomInviteCode(): string {
     return `${part()}-${part()}`;
 }
 
+function unusedInviteCode(): string {
+    let code = randomInviteCode();
+    while (getJamByCode.get(code)) code = randomInviteCode();
+    return code;
+}
+
+interface Jam { id: string; name: string; invite_code: string; locked: number };
+
 const insertJam = db.prepare("INSERT INTO jams (id, name, owner_id, invite_code, created_at) VALUES (?, ?, ?, ?, ?)");
-const getJamById = db.prepare("SELECT id, name, invite_code FROM jams WHERE id = ?");
-const getJamByCode = db.prepare("SELECT id, name, invite_code FROM jams WHERE invite_code = ?");
+const getJamById = db.prepare("SELECT id, name, invite_code, locked FROM jams WHERE id = ?");
+const getJamByCode = db.prepare("SELECT id, name, invite_code, locked FROM jams WHERE invite_code = ?");
+const setLocked = db.prepare("UPDATE jams SET locked = ? WHERE id = ?");
+const setInviteCode = db.prepare("UPDATE jams SET invite_code = ? WHERE id = ?");
 const insertMember = db.prepare("INSERT OR IGNORE INTO members (jam_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)");
 const listMyJams = db.prepare(`
     SELECT j.id, j.name, j.invite_code, m.role, j.created_at,
@@ -834,7 +871,13 @@ function onlineUsers(room: JamRoom): User[] {
 function broadcastPresence(jamId: string) {
     const room = rooms.get(jamId);
     if (!room) return;
-    const msg = JSON.stringify({ type: "presence", online: onlineUsers(room), members: membersOf.all(jamId) });
+    const jam = getJamById.get(jamId) as Jam;
+    const msg = JSON.stringify({
+        type: "presence",
+        online: onlineUsers(room),
+        members: membersOf.all(jamId),
+        jam: { name: jam.name, inviteCode: jam.invite_code, locked: !!jam.locked },
+    });
     for (const p of room.peers) p.send(msg);
 }
 
@@ -842,10 +885,15 @@ function broadcastProfile(userId: string) {
     for (const { jam_id } of membershipsOf.all(userId) as { jam_id: string }[]) broadcastPresence(jam_id);
 }
 
+function sendNotMember(ws: WSContext, jamId: string, userId: string) {
+    const banned = !!isBanned.get(jamId, userId);
+    ws.send(JSON.stringify({ type: "error", code: "not_a_member", message: banned ? "you're banned from this jam" : "you're not in this jam", banned }));
+}
+
 function disconnectMember(jamId: string, userId: string) {
     for (const [ws, jam] of connectionJam) {
         if (jam !== jamId || connectionUser.get(ws)?.id !== userId) continue;
-        sendError(ws, "not_a_member", "you're not in this jam anymore");
+        sendNotMember(ws, jamId, userId);
         connectionJam.delete(ws);
         rooms.get(jamId)?.peers.delete(ws);
         ws.close(4001, "removed");
@@ -978,6 +1026,7 @@ app.post("/auth/github", async (c) => {
     for (const [conn, u] of connectionUser) {
         if (u.id === user.id || u.id === finalId) connectionUser.set(conn, updated);
     }
+    if (merged) for (const { jam_id } of bansOfUser.all(finalId) as { jam_id: string }[]) disconnectMember(jam_id, finalId);
     broadcastProfile(finalId);
 
     return c.json({ user: updated, merged });
@@ -1094,9 +1143,7 @@ app.post("/jams", async (c) => {
     const name = typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 100) : "Untitled Jam";
     const id = randomBytes(8).toString("hex");
 
-    let inviteCode = randomInviteCode();
-    while (getJamByCode.get(inviteCode)) inviteCode = randomInviteCode();
-
+    const inviteCode = unusedInviteCode();
     const now = Date.now();
     insertJam.run(id, name, user.id, inviteCode, now);
     insertMember.run(id, user.id, "owner", now);
@@ -1107,7 +1154,7 @@ app.get("/invites/:code", (c) => {
     const user = userFromRequest(c);
     if (!user) return c.json({ error: "invalid token" }, 401);
 
-    const jam = getJamByCode.get(c.req.param("code").trim().toLowerCase()) as { id: string; name: string; invite_code: string } | undefined;
+    const jam = getJamByCode.get(c.req.param("code").trim().toLowerCase()) as Jam | undefined;
     if (!jam) return c.json({ error: "invalid code" }, 404);
     return c.json({ jamId: jam.id, name: jam.name, inviteCode: jam.invite_code });
 });
@@ -1118,11 +1165,13 @@ app.post("/jams/join", async (c) => {
 
     const body = await c.req.json().catch(() => null) ?? {};
     const code = typeof body.code === "string" ? body.code.trim().toLowerCase() : "";
-    const jam = getJamByCode.get(code) as { id: string; name: string; invite_code: string } | undefined;
+    const jam = getJamByCode.get(code) as Jam | undefined;
     if (!jam) return c.json({ error: "invalid invite code" }, 404);
 
-    if (!membershipOf.get(jam.id, user.id) && (memberCount.get(jam.id) as { n: number }).n >= MAX_MEMBERS) {
-        return c.json({ error: "that jam is full" }, 403);
+    if (!membershipOf.get(jam.id, user.id)) {
+        if (isBanned.get(jam.id, user.id)) return c.json({ error: "you're banned from that jam" }, 403);
+        if (jam.locked) return c.json({ error: "that jam is locked, ask the owner to unlock it" }, 403);
+        if ((memberCount.get(jam.id) as { n: number }).n >= MAX_MEMBERS) return c.json({ error: "that jam is full" }, 403);
     }
     insertMember.run(jam.id, user.id, "editor", Date.now());
     broadcastPresence(jam.id);
@@ -1140,6 +1189,52 @@ app.delete("/jams/:id/members/me", (c) => {
     removeMember.run(jamId, user.id);
     disconnectMember(jamId, user.id);
     return c.json({ ok: true });
+});
+
+const ownerOnly: MiddlewareHandler = async (c, next) => {
+    const user = userFromRequest(c);
+    if (!user) return c.json({ error: "invalid token" }, 401);
+    const me = membershipOf.get(c.req.param("id"), user.id) as { role: string } | undefined;
+    if (!me) return c.json({ error: "no such jam" }, 404);
+    if (me.role !== "owner") return c.json({ error: "only the owner can do that" }, 403);
+    await next();
+};
+
+app.delete("/jams/:id/members/:userId", ownerOnly, (c) => {
+    const jamId = c.req.param("id");
+    const userId = c.req.param("userId");
+    const member = membershipOf.get(jamId, userId) as { role: string } | undefined;
+    if (!member) return c.json({ error: "they're not in this jam" }, 404);
+    if (member.role === "owner") return c.json({ error: "you can't remove the owner" }, 403);
+
+    kickMember(jamId, userId, c.req.query("ban") === "1");
+    disconnectMember(jamId, userId);
+    return c.json({ ok: true });
+});
+
+app.get("/jams/:id/bans", ownerOnly, (c) => c.json(bansOfJam.all(c.req.param("id"))));
+
+app.delete("/jams/:id/bans/:userId", ownerOnly, (c) => {
+    removeBan.run(c.req.param("id"), c.req.param("userId"));
+    return c.json({ ok: true });
+});
+
+app.patch("/jams/:id", ownerOnly, async (c) => {
+    const jamId = c.req.param("id");
+    const body = await c.req.json().catch(() => null) ?? {};
+    if (typeof body.locked !== "boolean") return c.json({ error: "locked must be true or false" }, 400);
+
+    setLocked.run(Number(body.locked), jamId);
+    broadcastPresence(jamId);
+    return c.json({ ok: true });
+});
+
+app.post("/jams/:id/invite", ownerOnly, (c) => {
+    const jamId = c.req.param("id");
+    const inviteCode = unusedInviteCode();
+    setInviteCode.run(inviteCode, jamId);
+    broadcastPresence(jamId);
+    return c.json({ inviteCode });
 });
 
 app.get("/jams/:id/stats", (c) => {
@@ -1181,6 +1276,7 @@ app.put("/jams/:id/files/:fileId/snapshot", async (c) => {
     if (c.req.header("content-encoding") !== "gzip") return c.json({ error: "snapshots must be uploaded gzipped" }, 415);
 
     const gzipped = Buffer.from(await c.req.arrayBuffer());
+    if (!membershipOf.get(jamId, user.id)) return c.json({ error: "no such jam" }, 404);
     let content: Buffer;
     try {
         content = gunzipSync(gzipped, { maxOutputLength: MAX_UPLOAD_BYTES });
@@ -1259,6 +1355,10 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
     }
 
     if (msg.type === "auth") {
+        if (connectionJam.has(ws)) {
+            sendError(ws, "bad_message", "already in a jam on this connection");
+            return;
+        }
         const user = userFromToken(typeof msg.token === "string" ? msg.token : null);
         if (!user) {
             sendError(ws, "unauthorized", "invalid session token");
@@ -1286,7 +1386,7 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
             return;
         }
         if (!membershipOf.get(jam.id, me.id)) {
-            sendError(ws, "not_a_member", "join with an invite code first");
+            sendNotMember(ws, jam.id, me.id);
             return;
         }
         if (connectionJam.has(ws)) {

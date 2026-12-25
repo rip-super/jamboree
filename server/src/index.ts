@@ -1052,12 +1052,14 @@ const MIN_VIEWER_PROTOCOL = 5;
 const ALWAYS_LOCAL = new Set(["node_modules", ".git", ".vscode", ".jamboree"]);
 
 function comparableSegment(segment: string): string {
-    return segment.normalize("NFC").replace(/\p{Default_Ignorable_Code_Point}/gu, "").replace(/[. ]+$/, "").toLowerCase();
+    return segment.normalize("NFC").replace(/\p{Default_Ignorable_Code_Point}/gu, "").replace(/[. ]+$/, "").toUpperCase().toLowerCase();
 }
+
+const WINDOWS_SHORT_NAME = /^(git|vscode|jambor|node_m|env[^.]*)~\d/;
 
 function isAlwaysLocal(path: string): boolean {
     const segments = path.split("/").map(comparableSegment);
-    if (segments.some((segment) => ALWAYS_LOCAL.has(segment))) return true;
+    if (segments.some((segment) => ALWAYS_LOCAL.has(segment) || WINDOWS_SHORT_NAME.test(segment))) return true;
     return segments[segments.length - 1].startsWith(".env");
 }
 

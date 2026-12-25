@@ -71,12 +71,14 @@ function parentDir(path: string): string {
 }
 
 function comparableSegment(segment: string): string {
-    return segment.normalize("NFC").replace(/\p{Default_Ignorable_Code_Point}/gu, "").replace(/[. ]+$/, "").toLowerCase();
+    return segment.normalize("NFC").replace(/\p{Default_Ignorable_Code_Point}/gu, "").replace(/[. ]+$/, "").toUpperCase().toLowerCase();
 }
+
+const WINDOWS_SHORT_NAME = /^(git|vscode|jambor|node_m|env[^.]*)~\d/;
 
 function isAlwaysLocal(path: string): boolean {
     const segments = path.split("/").map(comparableSegment);
-    if (segments.some((segment) => ALWAYS_LOCAL.has(segment))) return true;
+    if (segments.some((segment) => ALWAYS_LOCAL.has(segment) || WINDOWS_SHORT_NAME.test(segment))) return true;
     return segments[segments.length - 1].startsWith(".env");
 }
 
@@ -946,19 +948,49 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         setTimeout(() => applyingDisk.delete(path), 50);
     }
 
-    async function writeToDisk(path: string, content: string) {
+    async function writeToDisk(path: string, content: string, id: string) {
         const uri = jamUri(path);
         if (!uri) return;
         const bytes = encoder.encode(content);
+        const hash = hashBytes(bytes);
         applyingDisk.add(path);
-        writtenHash.set(path, hashBytes(bytes));
+        writtenHash.set(path, hash);
         try {
             await vscode.workspace.fs.writeFile(uri, bytes);
+            claim(path, id, hash);
         } catch {
             touchBaseline(path, null);
+            keptPrivate.add(path);
         }
         setTimeout(() => applyingDisk.delete(path), 50);
     }
+
+    const keptPrivate = new Set<string>();
+
+    function isOurs(path: string, id: string): boolean {
+        return liveBaseline[path]?.id === id;
+    }
+
+    function claim(path: string, id: string, hash: string) {
+        keptPrivate.delete(path);
+        touchBaseline(path, { id, hash });
+    }
+
+    async function keepPrivateFile(path: string, entry: TreeEntry, incoming?: Uint8Array | null) {
+        if (readOnly || liveBaseline[path] || keptPrivate.has(path)) return;
+        const document = openDocument(path);
+        const mine = document ? encoder.encode(document.getText()) : await readLocal(path);
+        if (!mine || mine.length === 0 || (incoming && hashBytes(incoming) === hashBytes(mine))) return;
+        keptPrivate.add(path);
+        setTimeout(() => {
+            if (currentHash(entry) !== hashBytes(mine)) void saveLostCopy(path, mine);
+        }, 1500);
+    }
+
+    async function writesFinished(id: string) {
+        while (syncing.has(id) && !stopped) await sleep(5);
+    }
+
     async function deleteFromDisk(path: string) {
         const uri = jamUri(path);
         if (!uri) return;
@@ -1163,20 +1195,21 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 const path = pathOfId.get(id);
                 const ydoc = docs.get(id);
                 if (!path || !ydoc) return;
+                const entry = entryAt(path);
+                if (entry) await keepPrivateFile(path, entry);
                 const text = ydoc.getText("content").toString();
+                const hash = hashBytes(encoder.encode(text));
 
                 if (readOnly) {
-                    const hash = hashBytes(encoder.encode(text));
                     await keepOwnVersion(path, hash);
-                    touchBaseline(path, { id, hash });
-                    await writeToDisk(path, text);
+                    await writeToDisk(path, text, id);
                     if (docs.get(id)?.getText("content").toString() === text) return;
                     continue;
                 }
 
                 const document = openDocument(path);
                 if (!document) {
-                    await writeToDisk(path, text);
+                    await writeToDisk(path, text, id);
                     if (openDocument(path)) await sleep(200);
                     else if (docs.get(id)?.getText("content").toString() === text) return;
                     continue;
@@ -1184,6 +1217,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
 
                 const eol = text.includes("\r\n") ? vscode.EndOfLine.CRLF : text.includes("\n") ? vscode.EndOfLine.LF : document.eol;
                 if (document.eol === eol && withEol(document.getText(), "\n") === withEol(text, "\n")) {
+                    claim(path, id, hash);
                     scheduleSave(path);
                     return;
                 }
@@ -1447,7 +1481,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 const path = pathOfId.get(id);
                 if (!path) return;
                 if (suppressDiskWrite.has(id)) return;
-                if (!readOnly) touchBaseline(path, { id, hash: hashBytes(encoder.encode(ytext.toString())) });
+                if (!readOnly && isOurs(path, id)) touchBaseline(path, { id, hash: hashBytes(encoder.encode(ytext.toString())) });
                 if (!txn.local) void syncToEditor(id);
             });
 
@@ -1564,7 +1598,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             if (uri) try { mine = await vscode.workspace.fs.readFile(uri); } catch { }
         }
         forget(old.id);
-        await materialize(path, entry);
+        await materialize(entry);
         if (readOnly || !mine || mine.length === 0) return;
         const lost = mine;
         setTimeout(() => {
@@ -1572,11 +1606,9 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         }, 1500);
     }
 
-    async function materialize(path: string, entry: TreeEntry) {
+    async function materialize(entry: TreeEntry) {
         if (entry.kind === "snapshot") return;
-        const { ytext } = getDoc(entry.id);
-        const text = ytext.toString();
-        if (!readOnly) touchBaseline(path, { id: entry.id, hash: hashBytes(encoder.encode(text)) });
+        getDoc(entry.id);
         await syncToEditor(entry.id);
     }
 
@@ -1631,18 +1663,23 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         queueDiskWork(async () => {
             for (const [from, to, entry, state] of moves) {
                 await keepOwnVersion(to);
+                await writesFinished(entry.id);
+                const ours = isOurs(from, entry.id);
+                if (ours) await keepPrivateFile(to, entry, await readLocal(from));
                 const document = openDocument(from);
-                if (!readOnly && document?.isDirty) await document.save();
-                const moved = await moveOnDisk(from, to);
+                if (ours && !readOnly && document?.isDirty) await document.save();
+                const moved = ours && await moveOnDisk(from, to);
                 unmarkRenaming(from);
-                if (!moved) await materialize(to, entry);
+                if (!moved) await materialize(entry);
                 else if (!readOnly) await syncMovedFile(to, entry, state);
             }
             for (const [path, old, entry] of replaced) await replaceLocal(path, old, entry);
-            for (const [path, entry] of created) await materialize(path, entry);
+            for (const [, entry] of created) await materialize(entry);
             for (const [path, old] of gone) {
+                await writesFinished(old.id);
                 await keepOwnVersion(path);
                 forget(old.id);
+                if (!liveBaseline[path]) continue;
                 touchBaseline(path, null);
                 await deleteFromDisk(path);
             }
@@ -1758,7 +1795,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
 
         async function saveConflictCopy(path: string, bytes: Uint8Array) {
             conflicts++;
-            if (readOnly) liveBaseline[path] = { id: null, hash: hashBytes(bytes) };
+            liveBaseline[path] = { id: null, hash: hashBytes(bytes) };
             await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(folder.uri, CONFLICTS_DIR, stamp, path), bytes);
         }
 
@@ -1773,10 +1810,10 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 }));
             } else {
                 suppressDiskWrite.add(id);
-                const { ytext } = remote.rawUpdate ? applyKnownUpdate(id, remote.rawUpdate) : getDoc(id, undefined, true);
+                if (remote.rawUpdate) applyKnownUpdate(id, remote.rawUpdate);
+                else getDoc(id, undefined, true);
                 suppressDiskWrite.delete(id);
-                const hash = hashBytes(encoder.encode(ytext.toString()));
-                transfers.push(syncToEditor(id).then(() => { if (!stopped) touchBaseline(path, { id, hash }); }));
+                transfers.push(syncToEditor(id));
             }
         }
 
@@ -1822,7 +1859,12 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         const allPaths = new Set([...localBytes.keys(), ...remotes.keys(), ...Object.keys(liveBaseline)]);
         for (const path of allPaths) {
             if (stopped) return;
-            if (isIgnored(path) || readErrors.has(path)) continue;
+            if (isIgnored(path)) {
+                const mine = liveBaseline[path] ? await readLocal(path) : null;
+                if (mine && hashBytes(mine) !== liveBaseline[path].hash) delete liveBaseline[path];
+                continue;
+            }
+            if (readErrors.has(path)) continue;
             const baselineHash = liveBaseline[path]?.hash;
             const local = localBytes.get(path);
             if (pending.has(path)) {
@@ -1915,11 +1957,21 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
 
             await reloadRules(path);
             await loadGitignoresAbove(path);
-            if (isIgnored(path) || applyingDisk.has(path) || isRenaming(path)) return;
+            if (applyingDisk.has(path) || isRenaming(path)) return;
 
             const entry = entryAt(path);
+            if (isIgnored(path)) {
+                if (!entry || openDocument(path) || syncing.has(entry.id)) return;
+                const local = await readLocal(path);
+                if (local && ![writtenHash.get(path), liveBaseline[path]?.hash].includes(hashBytes(local))) touchBaseline(path, null);
+                return;
+            }
             if (!entry) {
                 await loadFromDisk(uri);
+                return;
+            }
+            if (!isOurs(path, entry.id)) {
+                if (entry.kind === "live") void syncToEditor(entry.id);
                 return;
             }
 
@@ -1991,13 +2043,21 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             }),
             vscode.workspace.onDidChangeTextDocument((e) => {
                 const path = relPath(e.document.uri);
-                if (!path || isIgnored(path) || isRenaming(path)) return;
+                if (!path || isRenaming(path)) return;
                 const entry = entryAt(path);
+                if (isIgnored(path)) {
+                    if (entry && e.contentChanges.length > 0 && !syncing.has(entry.id)) touchBaseline(path, null);
+                    return;
+                }
                 if (!entry) {
                     void seedFromEditor(path, e.document);
                     return;
                 }
                 if (entry.kind === "snapshot") return;
+                if (!isOurs(path, entry.id)) {
+                    if (e.contentChanges.length > 0) void syncToEditor(entry.id);
+                    return;
+                }
                 const text = e.document.getText();
                 if (Buffer.byteLength(text) > SNAPSHOT_SIZE_LIMIT && !syncing.has(entry.id)) {
                     addToTree([[path, encoder.encode(text)]]);
@@ -2016,7 +2076,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         for (const doc of vscode.workspace.textDocuments) {
             const path = relPath(doc.uri);
             const entry = path && doc.isDirty && !isIgnored(path) ? entryAt(path) : undefined;
-            if (!path || entry?.kind !== "live" || syncing.has(entry.id)) continue;
+            if (!path || entry?.kind !== "live" || syncing.has(entry.id) || !isOurs(path, entry.id)) continue;
             const { ydoc, ytext } = getDoc(entry.id);
             ydoc.transact(() => replaceText(ytext, doc.getText()), "tool");
             scheduleSave(path);

@@ -14,12 +14,24 @@
     let joining = false;
     /** @type {Record<string, string>} */
     const drafts = {};
+    const saved = vscode.getState() ?? {};
+    let tab = saved.tab === "chat" ? "chat" : "jam";
+    /** @type {{ messages: any[], people: Record<string, any> }} */
+    let chat = { messages: [], people: {} };
+    let chatHtml = "";
+    let stickToEnd = true;
+    const chatList = /** @type {HTMLElement} */ (document.getElementById("chat-list"));
+    const chatInput = /** @type {HTMLTextAreaElement} */ (document.getElementById("chat-input"));
+    const chatSend = /** @type {HTMLButtonElement} */ (document.getElementById("chat-send"));
+    const chatError = /** @type {HTMLElement} */ (document.getElementById("chat-error"));
+    chatInput.value = saved.message ?? "";
     /** @type {Map<string, number>} */
     const brokenPictures = new Map();
 
     const PICTURE_SIZE = 128;
     const PICTURE_MAX_FILE = 25 * 1024 * 1024;
     const BROKEN_RETRY_MS = 60000;
+    const CHAT_GROUP_MS = 5 * 60000;
 
     const pictureInput = document.createElement("input");
     pictureInput.type = "file";
@@ -282,6 +294,56 @@
         </section>`;
     }
 
+    function renderTabs() {
+        const button = (/** @type {string} */ id, /** @type {string} */ label) =>
+            `<button id="tab-${id}" class="tab" role="tab" aria-selected="${tab === id}" data-action="tab" data-tab="${id}">${label}</button>`;
+        return `<div class="tabs" role="tablist" aria-label="Jamboree">${button("jam", "Jam")}${button("chat", "Chat")}</div>`;
+    }
+
+    function saveView() {
+        vscode.setState({ tab, message: chatInput.value });
+    }
+
+    function formatTime(/** @type {number} */ at) {
+        const date = new Date(at);
+        const time = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+        if (date.toDateString() === new Date().toDateString()) return time;
+        return `${date.toLocaleDateString([], { month: "short", day: "numeric" })}, ${time}`;
+    }
+
+    function renderMessages() {
+        /** @type {any} */
+        let last = null;
+        return chat.messages.map((m) => {
+            const author = chat.people[m.userId] ?? { name: "Someone", color: state.colors[0], avatar: null };
+            const continues = last && !last.system && last.userId === m.userId && m.at - last.at < CHAT_GROUP_MS;
+            last = m;
+            if (m.system) return `<p class="chat-system muted small" title="${esc(formatTime(m.at))}">${esc(author.name)} ${esc(m.body)}</p>`;
+            const body = `<div class="chat-body">${esc(m.body)}</div>`;
+            if (continues) return body;
+            return `<div class="chat-author">${avatar(author, "sm")}<span class="person-name">${esc(author.name)}</span><span class="muted small">${esc(formatTime(m.at))}</span></div>${body}`;
+        }).join("") || `<p class="chat-system muted small">No messages yet. Say hi!</p>`;
+    }
+
+    function renderChat() {
+        const open = !!state.jam && (!!state.me || state.serverReachable) && tab === "chat";
+        const opening = open && !document.body.classList.contains("is-chatting");
+        document.body.classList.toggle("is-chatting", open);
+        if (!open) return;
+
+        const connected = state.connection === "connected";
+        chatSend.disabled = !connected;
+        chatInput.placeholder = connected ? "Message the jam" : "Offline, reconnecting…";
+        if (opening) stickToEnd = true;
+        const html = renderMessages();
+        if (html !== chatHtml) {
+            chatHtml = html;
+            chatList.innerHTML = html;
+            applyPersonColors();
+        }
+        if (stickToEnd) chatList.scrollTop = chatList.scrollHeight;
+    }
+
     function renderStart() {
         const code = drafts["join-code"] ?? "";
         return `
@@ -338,16 +400,18 @@
         if (!state) { app.innerHTML = ""; return; }
 
         const active = /** @type {HTMLInputElement | null} */ (document.activeElement);
-        const focusId = active && active.id ? active.id : null;
+        const focusId = active && active.id && app.contains(active) ? active.id : null;
         const sel = active && focusId && "selectionStart" in active ? [active.selectionStart, active.selectionEnd] : null;
 
         let html;
         if (!state.me && !state.serverReachable) html = renderUnreachable();
-        else html = renderProfile() + (state.jam ? renderInJam() : renderStart());
-        html += `<footer class="footer"><button class="btn-link small" data-action="openSettings">Extension settings</button></footer>`;
+        else if (state.jam && tab === "chat") html = renderTabs();
+        else html = (state.jam ? renderTabs() : "") + renderProfile() + (state.jam ? renderInJam() : renderStart());
+        if (!state.jam || tab !== "chat") html += `<footer class="footer"><button class="btn-link small" data-action="openSettings">Extension settings</button></footer>`;
         app.innerHTML = html;
         applyPersonColors();
         showFiles();
+        renderChat();
 
         if (focusId) {
             const el = /** @type {HTMLInputElement | null} */ (document.getElementById(focusId));
@@ -367,7 +431,7 @@
     }
 
     function applyPersonColors() {
-        for (const el of app.querySelectorAll("[data-person]")) {
+        for (const el of document.querySelectorAll("[data-person]")) {
             const color = /** @type {HTMLElement} */ (el).dataset.person || "";
             if (HEX.test(color)) /** @type {HTMLElement} */ (el).style.setProperty("--person", color);
         }
@@ -415,7 +479,7 @@
         render();
     });
 
-    app.addEventListener("error", (e) => {
+    document.addEventListener("error", (e) => {
         const img = e.target;
         if (!(img instanceof HTMLImageElement)) return;
         const holder = /** @type {HTMLElement | null} */ (img.closest(".avatar-picture"));
@@ -431,6 +495,21 @@
         if (el && state?.connectedAt) el.textContent = formatDuration(Date.now() - state.connectedAt);
     }
     setInterval(tick, 15000);
+
+    chatList.addEventListener("scroll", () => {
+        stickToEnd = chatList.scrollHeight - chatList.scrollTop - chatList.clientHeight < 40;
+    });
+
+    chatInput.addEventListener("input", () => {
+        chatError.textContent = "";
+        saveView();
+    });
+
+    chatInput.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
+        e.preventDefault();
+        if (!chatSend.disabled) chatSend.click();
+    });
 
     app.addEventListener("input", (e) => {
         const t = /** @type {HTMLInputElement} */ (e.target);
@@ -448,6 +527,12 @@
         if (!btn) return;
         const action = btn.dataset.action;
         switch (action) {
+            case "tab":
+                tab = btn.dataset.tab === "chat" ? "chat" : "jam";
+                saveView();
+                render();
+                if (tab === "chat") chatInput.focus();
+                return;
             case "editProfile":
                 editingProfile = true; profileError = "";
                 clearProfileDrafts();
@@ -494,9 +579,20 @@
         }
     });
 
-    app.addEventListener("submit", (e) => {
+    document.addEventListener("submit", (e) => {
         e.preventDefault();
         const form = /** @type {HTMLFormElement} */ (e.target);
+
+        if (form.id === "chat-form") {
+            const body = chatInput.value.trim();
+            if (!body) return;
+            chatInput.value = "";
+            chatError.textContent = "";
+            stickToEnd = true;
+            saveView();
+            vscode.postMessage({ type: "sendChat", body });
+            return;
+        }
 
         if (form.id === "join-form") {
             const code = (drafts["join-code"] ?? "").trim();
@@ -542,8 +638,17 @@
             if (!state) return;
             state.files = msg.files;
             showFiles();
+        } else if (msg.type === "chat") {
+            chat = msg.chat;
+            if (state) renderChat();
+        } else if (msg.type === "chatRefused") {
+            if (!chatInput.value) chatInput.value = msg.body;
+            chatError.textContent = `${msg.error.charAt(0).toUpperCase()}${msg.error.slice(1)}.`;
+            saveView();
         } else if (msg.type === "editProfile") {
             if (!editingProfile) clearProfileDrafts();
+            tab = "jam";
+            saveView();
             editingProfile = true; render();
             document.getElementById("profile-name")?.focus();
         } else if (msg.type === "profileResult") {

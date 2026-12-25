@@ -252,6 +252,14 @@ interface Member extends OnlineUser {
     role?: string;
 }
 
+interface ChatMessage {
+    id: number;
+    userId: string;
+    body: string;
+    system: number;
+    at: number;
+}
+
 interface MyJam {
     jamId: string;
     name: string;
@@ -542,6 +550,7 @@ interface CursorMarks {
     labelTimer?: NodeJS.Timeout;
 }
 
+const MAX_CHAT_MESSAGES = 1000;
 const CURSOR_SEND_MS = 100;
 const CURSOR_DRAW_MS = 30;
 const CURSOR_LABEL_MS = 2000;
@@ -567,6 +576,7 @@ function sleep(ms: number): Promise<void> {
 interface SyncSession extends vscode.Disposable {
     undo(editor: vscode.TextEditor, redo: boolean): Promise<boolean>;
     follow(userId: string | null): void;
+    chat(body: string): boolean;
 }
 
 interface SyncHooks {
@@ -579,6 +589,8 @@ interface SyncHooks {
     onPresence(online: OnlineUser[], members: Member[], jam?: Omit<JamBinding, "jamId">): void;
     onFiles(files: Record<string, string>): void;
     onFollowing(userId: string | null): void;
+    onChat(messages: ChatMessage[], people: OnlineUser[], isHistory: boolean): void;
+    onChatRefused(body: string, reason: string): void;
 }
 
 // #endregion
@@ -2066,8 +2078,14 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             return;
         }
 
+        if (msg.type === "chat") {
+            hooks.onChat(msg.messages, msg.people, !!msg.history);
+            return;
+        }
+
         if (msg.type === "error") {
-            if (msg.code === "no_such_jam") hooks.onJamGone("deleted", msg.deletedBy);
+            if (msg.code === "chat_refused") hooks.onChatRefused(msg.body, msg.message);
+            else if (msg.code === "no_such_jam") hooks.onJamGone("deleted", msg.deletedBy);
             else if (msg.code === "not_a_member") hooks.onJamGone(msg.banned ? "banned" : "not_member");
             else if (msg.code === "unauthorized") {
                 shutdown();
@@ -2163,6 +2181,11 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     return {
         undo,
         follow,
+        chat(body) {
+            if (ws.readyState !== WebSocket.OPEN) return false;
+            send({ type: "chat", body });
+            return true;
+        },
         dispose() {
             shutdown();
             ws.close();
@@ -2323,6 +2346,7 @@ interface SidebarActions {
     joinJam(code: string): Promise<{ ok: boolean; error: string | null }>;
     leaveJam(): Promise<void>;
     follow(userId: string | null): void;
+    sendChat(body: string): void;
     manageMembers(userId?: string): Promise<void>;
     renameJam(): Promise<void>;
     deleteJam(): Promise<void>;
@@ -2347,6 +2371,7 @@ type Incoming =
     | { type: "joinJam"; code: string }
     | { type: "leaveJam" }
     | { type: "follow"; userId: string | null }
+    | { type: "sendChat"; body: string }
     | { type: "manageMembers"; userId?: string }
     | { type: "renameJam" }
     | { type: "deleteJam" }
@@ -2372,6 +2397,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     constructor(
         private readonly extensionUri: vscode.Uri,
         private readonly getState: () => SidebarState,
+        private readonly getChat: () => { messages: ChatMessage[]; people: Record<string, OnlineUser> },
         private readonly actions: SidebarActions,
     ) { }
 
@@ -2392,6 +2418,14 @@ class SidebarProvider implements vscode.WebviewViewProvider {
 
     showFiles(files: Record<string, string>) {
         void this.view?.webview.postMessage({ type: "files", files });
+    }
+
+    showChat() {
+        void this.view?.webview.postMessage({ type: "chat", chat: this.getChat() });
+    }
+
+    chatRefused(body: string, error: string) {
+        void this.view?.webview.postMessage({ type: "chatRefused", body, error });
     }
 
     get visible(): boolean {
@@ -2415,6 +2449,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
         const post = (m: unknown) => this.view?.webview.postMessage(m);
         switch (msg.type) {
             case "ready":
+                this.showChat();
                 this.update();
                 this.flushEditProfile();
                 void this.actions.refreshJams();
@@ -2427,6 +2462,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
             }
             case "leaveJam": return this.actions.leaveJam();
             case "follow": return this.actions.follow(msg.userId);
+            case "sendChat": return this.actions.sendChat(msg.body);
             case "manageMembers": return this.actions.manageMembers(msg.userId);
             case "renameJam": return this.actions.renameJam();
             case "deleteJam": return this.actions.deleteJam();
@@ -2467,6 +2503,14 @@ class SidebarProvider implements vscode.WebviewViewProvider {
                 </head>
                     <body>
                     <main id="app" aria-live="polite"></main>
+                    <section id="chat">
+                        <div id="chat-list" role="log" aria-label="Chat" tabindex="0"></div>
+                        <p id="chat-error" class="error small" role="alert"></p>
+                        <form id="chat-form" novalidate>
+                            <textarea id="chat-input" class="input" rows="1" maxlength="2000" aria-label="Message"></textarea>
+                            <button id="chat-send" class="btn" type="submit">Send</button>
+                        </form>
+                    </section>
                     <script nonce="${nonce}" src="${js}"></script>
                 </body>
             </html>
@@ -2491,6 +2535,8 @@ export function activate(context: vscode.ExtensionContext) {
     let members: Member[] = [];
     let files: Record<string, string> = {};
     let following: string | null = null;
+    let chat: ChatMessage[] = [];
+    let chatPeople: Record<string, OnlineUser> = {};
     const filesChanged = new vscode.EventEmitter<undefined>();
     let leaving = false;
     let myJams: MyJam[] | null = null;
@@ -2555,17 +2601,20 @@ export function activate(context: vscode.ExtensionContext) {
             files,
             following,
             myJams,
-            pictures: picturesFor([identity?.picture, ...members.map((u) => u.picture)]),
+            pictures: picturesFor([identity?.picture, ...[...members, ...Object.values(chatPeople)].map((u) => u.picture)]),
             colors: COLORS,
             emojis: EMOJIS,
         }
     }
 
-    const sidebar = new SidebarProvider(context.extensionUri, sidebarState, {
+    const sidebar = new SidebarProvider(context.extensionUri, sidebarState, () => ({ messages: chat, people: chatPeople }), {
         createJam: (where) => createJam(where),
         joinJam: (code) => joinByCode(code),
         leaveJam: () => leaveJam(),
         follow: (userId) => session?.follow(userId),
+        sendChat: (body) => {
+            if (!session?.chat(body)) sidebar.chatRefused(body, "you're offline, so that didn't send");
+        },
         manageMembers: (userId) => manageMembers(userId),
         renameJam: () => renameJam(),
         deleteJam: () => deleteJam(),
@@ -2702,6 +2751,11 @@ export function activate(context: vscode.ExtensionContext) {
         session?.dispose();
         session = null;
         clearTimeout(retryTimer);
+        if (current?.jamId !== binding.jamId) {
+            chat = [];
+            chatPeople = {};
+            sidebar.showChat();
+        }
         current = binding;
         connection = "connecting";
         connectedAt = null;
@@ -2802,6 +2856,8 @@ export function activate(context: vscode.ExtensionContext) {
                 const oldRole = myRole();
                 online = users;
                 members = everyone;
+                chatPeople = { ...chatPeople, ...Object.fromEntries(everyone.map((person) => [person.id, person])) };
+                sidebar.showChat();
                 filesChanged.fire(undefined);
                 if (oldRole && oldRole !== "owner" && isOwner()) showInfo(`jamboree: you own "${binding.name}" now`);
                 changed();
@@ -2817,6 +2873,14 @@ export function activate(context: vscode.ExtensionContext) {
                 following = userId;
                 changed();
             },
+            onChat: (messages, people, isHistory) => {
+                if (current !== binding) return;
+                chat = (isHistory ? messages : [...chat, ...messages]).slice(-MAX_CHAT_MESSAGES);
+                chatPeople = { ...(isHistory ? {} : chatPeople), ...Object.fromEntries(people.map((person) => [person.id, person])) };
+                picturesFor(people.map((person) => person.picture));
+                sidebar.showChat();
+            },
+            onChatRefused: (body, reason) => sidebar.chatRefused(body, reason),
         });
     }
 

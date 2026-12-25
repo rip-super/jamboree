@@ -224,6 +224,18 @@ db.exec(`
 db.exec("CREATE INDEX IF NOT EXISTS edit_log_by_doc ON edit_log (jam_id, doc_id, seq)");
 db.exec("CREATE INDEX IF NOT EXISTS edit_log_by_time ON edit_log (jam_id, ts)");
 
+db.exec(`
+    CREATE TABLE IF NOT EXISTS chat (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        jam_id TEXT NOT NULL REFERENCES jams(id),
+        user_id TEXT NOT NULL REFERENCES users(id),
+        body TEXT NOT NULL,
+        system INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+    )
+`);
+db.exec("CREATE INDEX IF NOT EXISTS chat_by_jam ON chat (jam_id, id)");
+
 db.pragma(`user_version = ${DB_VERSION}`);
 
 const COLORS = ["#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#d19a66"];
@@ -453,6 +465,7 @@ const mergeUsers = db.transaction((fromId: string, intoId: string) => {
     db.prepare("DELETE FROM bans WHERE user_id = ? AND jam_id IN (SELECT id FROM jams WHERE owner_id = ?)").run(intoId, intoId);
     db.prepare("DELETE FROM members WHERE user_id = ? AND jam_id IN (SELECT jam_id FROM bans WHERE user_id = ?)").run(intoId, intoId);
     db.prepare("UPDATE edit_log SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
+    db.prepare("UPDATE chat SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
     db.prepare("UPDATE sessions SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
     db.prepare("UPDATE clients SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
     for (const room of rooms.values()) {
@@ -657,7 +670,7 @@ const deleteJam = db.transaction((jamId: string) => {
     for (const { hash } of versionHashes.all(jamId) as { hash: string }[]) {
         if (deleteLastBlob.run(hash).changes === 0) decrementBlob.run(hash);
     }
-    for (const table of ["trees", "live_docs", "snapshots", "snapshot_versions", "edit_log", "clients", "checkpoints", "bans", "members"]) {
+    for (const table of ["trees", "live_docs", "snapshots", "snapshot_versions", "edit_log", "clients", "checkpoints", "chat", "bans", "members"]) {
         db.prepare(`DELETE FROM ${table} WHERE jam_id = ?`).run(jamId);
     }
     db.prepare("DELETE FROM jams WHERE id = ?").run(jamId);
@@ -756,6 +769,7 @@ function watchTree(jamId: string, room: JamRoom) {
         for (const [fileId, path] of removed) {
             if (room.files.has(fileId)) continue;
             logEvent(jamId, fileId, userId, "delete", null, { meta: { path }, path });
+            if (userId) announceDeleted(jamId, room, userId, path);
             purgeFile(jamId, room, fileId);
         }
     });
@@ -904,6 +918,74 @@ function broadcastPresence(jamId: string) {
         jam: { name: jam.name, inviteCode: jam.invite_code, locked: !!jam.locked, defaultRole: jam.default_role },
     });
     for (const p of room.peers) p.send(msg);
+}
+
+interface ChatMessage { id: number; userId: string; body: string; system: number; at: number };
+const MAX_CHAT_MESSAGES = 1000;
+const MAX_CHAT_LENGTH = 2000;
+const CHAT_BURST = 10;
+const CHAT_BURST_MS = 10_000;
+const DELETED_BATCH_MS = 2000;
+const chatTimes = new WeakMap<WSContext, number[]>();
+
+const insertChat = db.prepare("INSERT INTO chat (jam_id, user_id, body, system, created_at) VALUES (?, ?, ?, ?, ?)");
+const trimChat = db.prepare("DELETE FROM chat WHERE jam_id = ? AND id <= (SELECT id FROM chat WHERE jam_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?)");
+const chatOf = db.prepare("SELECT id, user_id AS userId, body, system, created_at AS at FROM chat WHERE jam_id = ? ORDER BY id");
+const lastChatOf = db.prepare("SELECT user_id AS userId, body, system FROM chat WHERE jam_id = ? ORDER BY id DESC LIMIT 1");
+const chattersOf = db.prepare("SELECT id, name, color, avatar, picture FROM users WHERE id IN (SELECT user_id FROM chat WHERE jam_id = ?)");
+
+const saveChat = db.transaction((jamId: string, userId: string, body: string, system: number, at: number) => {
+    const id = Number(insertChat.run(jamId, userId, body, system, at).lastInsertRowid);
+    trimChat.run(jamId, jamId, MAX_CHAT_MESSAGES);
+    return id;
+});
+
+function postChat(jamId: string, userId: string, body: string, system = false) {
+    const user = getUserById.get(userId) as User | undefined;
+    if (!user || !getJamById.get(jamId)) return;
+    const at = Date.now();
+    const message: ChatMessage = { id: saveChat(jamId, userId, body, Number(system), at), userId, body, system: Number(system), at };
+    const msg = JSON.stringify({ type: "chat", messages: [message], people: [user] });
+    for (const p of rooms.get(jamId)?.peers ?? []) p.send(msg);
+}
+
+function announce(jamId: string, userId: string, what: string) {
+    const last = lastChatOf.get(jamId) as Pick<ChatMessage, "userId" | "body" | "system"> | undefined;
+    if (last?.system && last.userId === userId && last.body === what) return;
+    postChat(jamId, userId, what, true);
+}
+
+const deletedPaths = new Map<string, Set<string>>();
+
+function announceDeleted(jamId: string, room: JamRoom, userId: string, path: string) {
+    const key = `${jamId} ${userId}`;
+    const waiting = deletedPaths.get(key);
+    if (waiting) {
+        waiting.add(path);
+        return;
+    }
+    const deleted = new Set([path]);
+    deletedPaths.set(key, deleted);
+    setTimeout(() => {
+        deletedPaths.delete(key);
+        const gone = [...deleted].filter((p) => !treePaths(room).has(p));
+        if (gone.length === 0) return;
+        try {
+            announce(jamId, userId, gone.length === 1 ? `deleted ${gone[0]}` : `deleted ${gone.length} files`);
+        } catch (err) {
+            console.error("couldn't save a chat message:", err);
+        }
+    }, DELETED_BATCH_MS);
+}
+
+function whyCantChat(ws: WSContext, body: unknown): string | null {
+    if (typeof body !== "string" || !body.trim()) return "that message is empty";
+    if (body.length > MAX_CHAT_LENGTH) return `messages can be at most ${MAX_CHAT_LENGTH} characters`;
+    const now = Date.now();
+    const recent = (chatTimes.get(ws) ?? []).filter((at) => now - at < CHAT_BURST_MS);
+    if (recent.length >= CHAT_BURST) return "you're sending messages too fast, wait a few seconds";
+    chatTimes.set(ws, [...recent, now]);
+    return null;
 }
 
 interface Cursor { client: number; file: string | null; anchor?: string; head?: string; following?: string; movedAt: number };
@@ -1229,13 +1311,15 @@ app.post("/jams/join", async (c) => {
     const jam = getJamByCode.get(code) as Jam | undefined;
     if (!jam) return c.json({ error: "invalid invite code" }, 404);
 
-    if (!membershipOf.get(jam.id, user.id)) {
+    const isNew = !membershipOf.get(jam.id, user.id);
+    if (isNew) {
         if (isBanned.get(jam.id, user.id)) return c.json({ error: "you're banned from that jam" }, 403);
         if (jam.locked) return c.json({ error: "that jam is locked, ask the owner to unlock it" }, 403);
         if ((memberCount.get(jam.id) as { n: number }).n >= MAX_MEMBERS) return c.json({ error: "that jam is full" }, 403);
     }
     insertMember.run(jam.id, user.id, jam.default_role, Date.now());
     broadcastPresence(jam.id);
+    if (isNew) announce(jam.id, user.id, "joined");
     return c.json({ jamId: jam.id, name: jam.name, inviteCode: jam.invite_code });
 });
 
@@ -1249,6 +1333,7 @@ app.delete("/jams/:id/members/me", (c) => {
 
     removeMember.run(jamId, user.id);
     disconnectMember(jamId, user.id);
+    announce(jamId, user.id, "left");
     return c.json({ ok: true });
 });
 
@@ -1269,8 +1354,10 @@ app.delete("/jams/:id/members/:userId", ownerOnly, (c) => {
     if (!member) return c.json({ error: "they're not in this jam" }, 404);
     if (member.role === "owner") return c.json({ error: "you can't remove the owner" }, 403);
 
-    kickMember(jamId, userId, c.req.query("ban") === "1");
+    const ban = c.req.query("ban") === "1";
+    kickMember(jamId, userId, ban);
     disconnectMember(jamId, userId);
+    announce(jamId, userId, ban ? "was banned" : "was kicked");
     return c.json({ ok: true });
 });
 
@@ -1378,6 +1465,12 @@ app.get("/jams/:id/files/:fileId/replay", (c) => {
 });
 
 const SHA256 = /^[0-9a-f]{64}$/;
+const LOCKFILES = new Set([
+    "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb",
+    "Cargo.lock", "Gemfile.lock", "composer.lock", "Pipfile.lock", "poetry.lock", "pdm.lock", "uv.lock", "pixi.lock",
+    "go.sum", "Gopkg.lock", "glide.lock", "Package.resolved", "pubspec.lock", "packages.lock.json", "mix.lock",
+    "deno.lock", "flake.lock", "MODULE.bazel.lock", "esy.lock", "Manifest.toml",
+]);
 
 function whyCantEdit(jamId: string, userId: string): { error: string; status: 403 | 404 } | null {
     const member = membershipOf.get(jamId, userId) as { role: string } | undefined;
@@ -1434,6 +1527,7 @@ app.put("/jams/:id/files/:fileId/snapshot", async (c) => {
             const replacedBy = peerId !== user.id && peerId === replacedUser ? user.name : undefined;
             p.send(JSON.stringify({ type: "snapshot", id: fileId, ...info, replacedBy }));
         }
+        if (current && current !== hash && LOCKFILES.has(file.path.split("/").at(-1)!)) announce(jamId, user.id, "updated dependencies");
         return c.json(info);
     } catch (err) {
         if (err instanceof JamFullError) return c.json({ error: "this jam is out of space" }, 507);
@@ -1551,6 +1645,7 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
         for (const [id, info] of room.snapshots) {
             ws.send(JSON.stringify({ type: "snapshot", id, ...info }));
         }
+        ws.send(JSON.stringify({ type: "chat", messages: chatOf.all(jam.id), people: chattersOf.all(jam.id), history: true }));
         ws.send(JSON.stringify({ type: "synced" }));
         broadcastPresence(jam.id);
         broadcastCursors(jam.id);
@@ -1572,6 +1667,13 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
         cursor.following = typeof msg.following === "string" && USER_ID.test(msg.following) ? msg.following : undefined;
         cursor.movedAt = Date.now();
         broadcastCursors(jamId);
+        return;
+    }
+
+    if (msg.type === "chat") {
+        const refused = whyCantChat(ws, msg.body);
+        if (refused) ws.send(JSON.stringify({ type: "error", code: "chat_refused", message: refused, body: msg.body }));
+        else postChat(jamId, me.id, msg.body.trim());
         return;
     }
 

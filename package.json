@@ -17,6 +17,10 @@
     },
     "homepage": "https://github.com/rip-super/jamboree#readme",
     "private": true,
+    "overrides": {
+        "diff": "^8.0.4",
+        "serialize-javascript": "^7.0.6"
+    },
     "workspaces": [
         "server",
         "extension"

@@ -309,8 +309,11 @@
         count.title = chat.unread ? `${chat.unread} unread` : "";
     }
 
+    const MAX_REFS = 10;
+
     function renderBody(/** @type {string} */ body) {
-        return esc(body).replace(/`([^`\n]+):(\d{1,7})(?:-(\d{1,7}))?`/g, (_, path, from, to) =>
+        let refs = 0;
+        return esc(body).replace(/`([^`\n]+):(\d{1,7})(?:-(\d{1,7}))?`/g, (whole, path, from, to) => ++refs > MAX_REFS ? whole :
             `<button class="btn-link chat-ref" data-action="openCodeRef" data-path="${path}" data-from="${from}" data-to="${to ?? from}">${path}:${from}${to ? `-${to}` : ""}</button>`);
     }
 

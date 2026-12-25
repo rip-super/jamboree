@@ -11,7 +11,8 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { existsSync, renameSync, rmSync, statfsSync } from "node:fs";
 
 const app = new Hono();
-const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
+const { injectWebSocket, upgradeWebSocket, wss } = createNodeWebSocket({ app });
+wss.options.maxPayload = 32 * 1024 * 1024;
 const db = new Database("jamboree.db");
 db.pragma("journal_mode = WAL");
 
@@ -898,11 +899,15 @@ const latestCheckpoint = db.prepare("SELECT seq, state FROM checkpoints WHERE ja
 
 const connectionUser = new Map<object, User>();
 
-function onlineUsers(room: JamRoom): User[] {
-    const seen = new Map<string, User>();
+function publicProfile({ id, name, color, avatar, picture }: User) {
+    return { id, name, color, avatar, picture };
+}
+
+function onlineUsers(room: JamRoom) {
+    const seen = new Map<string, ReturnType<typeof publicProfile>>();
     for (const p of room.peers) {
         const u = connectionUser.get(p);
-        if (u && !seen.has(u.id)) seen.set(u.id, u);
+        if (u && !seen.has(u.id)) seen.set(u.id, publicProfile(u));
     }
     return [...seen.values()];
 }
@@ -926,7 +931,11 @@ const MAX_CHAT_LENGTH = 2000;
 const CHAT_BURST = 10;
 const CHAT_BURST_MS = 10_000;
 const DELETED_BATCH_MS = 2000;
-const chatTimes = new WeakMap<WSContext, number[]>();
+const MAX_HISTORY_BYTES = 1024 * 1024;
+const chatTimes = new Map<string, number[]>();
+every(60_000, () => {
+    for (const [key, times] of chatTimes) if (Date.now() - times.at(-1)! > CHAT_BURST_MS) chatTimes.delete(key);
+});
 
 const insertChat = db.prepare("INSERT INTO chat (jam_id, user_id, body, system, created_at) VALUES (?, ?, ?, ?, ?)");
 const trimChat = db.prepare("DELETE FROM chat WHERE jam_id = ? AND id <= (SELECT id FROM chat WHERE jam_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?)");
@@ -940,12 +949,19 @@ const saveChat = db.transaction((jamId: string, userId: string, body: string, sy
     return id;
 });
 
+function chatHistory(jamId: string): ChatMessage[] {
+    const messages = chatOf.all(jamId) as ChatMessage[];
+    let bytes = 0;
+    const lastLeftOut = messages.findLastIndex((message) => (bytes += Buffer.byteLength(JSON.stringify(message.body))) > MAX_HISTORY_BYTES);
+    return messages.slice(lastLeftOut + 1);
+}
+
 function postChat(jamId: string, userId: string, body: string, system = false) {
     const user = getUserById.get(userId) as User | undefined;
     if (!user || !getJamById.get(jamId)) return;
     const at = Date.now();
     const message: ChatMessage = { id: saveChat(jamId, userId, body, Number(system), at), userId, body, system: Number(system), at };
-    const msg = JSON.stringify({ type: "chat", messages: [message], people: [user] });
+    const msg = JSON.stringify({ type: "chat", messages: [message], people: [publicProfile(user)] });
     for (const p of rooms.get(jamId)?.peers ?? []) p.send(msg);
 }
 
@@ -978,19 +994,21 @@ function announceDeleted(jamId: string, room: JamRoom, userId: string, path: str
     }, DELETED_BATCH_MS);
 }
 
-function whyCantChat(ws: WSContext, body: unknown): string | null {
+function whyCantChat(jamId: string, userId: string, body: unknown): string | null {
     if (typeof body !== "string" || !body.trim()) return "that message is empty";
     if (body.length > MAX_CHAT_LENGTH) return `messages can be at most ${MAX_CHAT_LENGTH} characters`;
     const now = Date.now();
-    const recent = (chatTimes.get(ws) ?? []).filter((at) => now - at < CHAT_BURST_MS);
+    const key = `${jamId} ${userId}`;
+    const recent = (chatTimes.get(key) ?? []).filter((at) => now - at < CHAT_BURST_MS);
     if (recent.length >= CHAT_BURST) return "you're sending messages too fast, wait a few seconds";
-    chatTimes.set(ws, [...recent, now]);
+    chatTimes.set(key, [...recent, now]);
     return null;
 }
 
 interface Cursor { client: number; file: string | null; anchor?: string; head?: string; following?: string; movedAt: number };
 const connectionCursor = new Map<object, Cursor>();
 const CURSOR_BATCH_MS = 50;
+const MAX_CURSOR_BACKLOG = 1024 * 1024;
 const USER_ID = /^[0-9a-f]{16}$/;
 const RELATIVE_POSITION = /^[A-Za-z0-9+/]{1,100}={0,2}$/;
 
@@ -1005,7 +1023,7 @@ function broadcastCursors(jamId: string) {
             if (cursor?.file) cursors.push({ ...cursor, userId: connectionUser.get(p)?.id });
         }
         const msg = JSON.stringify({ type: "cursors", cursors });
-        for (const p of room.peers) p.send(msg);
+        for (const p of room.peers) if (socketOf(p as WSContext).bufferedAmount < MAX_CURSOR_BACKLOG) p.send(msg);
     }, CURSOR_BATCH_MS);
 }
 
@@ -1560,10 +1578,32 @@ app.get("/jams/:id/blobs/:hash", async (c) => {
 const connectionJam = new Map<WSContext, string>();
 const lastHeard = new Map<WSContext, number>();
 const SILENT_MS = 90_000;
+const MAX_CONNECTIONS = 5;
+const MAX_BACKLOG = 4 * 1024 * 1024;
+const STUCK_MS = 60_000;
+const backlog = new Map<WSContext, { bytes: number; since: number }>();
+
+function socketOf(ws: WSContext) {
+    return ws.raw as { terminate(): void; bufferedAmount: number };
+}
+
+function isStuck(ws: WSContext): boolean {
+    const bytes = socketOf(ws).bufferedAmount;
+    const before = backlog.get(ws);
+    if (bytes < MAX_BACKLOG) backlog.delete(ws);
+    else if (!before || bytes < before.bytes) backlog.set(ws, { bytes, since: Date.now() });
+    else return Date.now() - before.since > STUCK_MS;
+    return false;
+}
 
 every(5_000, () => {
-    for (const [ws, at] of lastHeard) if (Date.now() - at > SILENT_MS) (ws.raw as { terminate(): void }).terminate();
+    for (const [ws, at] of lastHeard) if (Date.now() - at > SILENT_MS || isStuck(ws)) socketOf(ws).terminate();
 });
+
+function dropOldConnections(jamId: string, userId: string) {
+    const mine = [...connectionJam].filter(([ws, jam]) => jam === jamId && connectionUser.get(ws)?.id === userId);
+    for (const [ws] of mine.slice(0, Math.max(0, mine.length - MAX_CONNECTIONS + 1))) socketOf(ws).terminate();
+}
 
 const FILE_MESSAGES = new Set(["request_state", "update"]);
 
@@ -1622,6 +1662,7 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
             sendError(ws, "bad_message", "already in a jam on this connection");
             return;
         }
+        dropOldConnections(jam.id, me.id);
         const room = loadRoom(jam.id);
         room.peers.add(ws);
         connectionJam.set(ws, jam.id);
@@ -1647,7 +1688,7 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
         for (const [id, info] of room.snapshots) {
             ws.send(JSON.stringify({ type: "snapshot", id, ...info }));
         }
-        ws.send(JSON.stringify({ type: "chat", messages: chatOf.all(jam.id), people: chattersOf.all(jam.id), history: true }));
+        ws.send(JSON.stringify({ type: "chat", messages: chatHistory(jam.id), people: chattersOf.all(jam.id), history: true }));
         ws.send(JSON.stringify({ type: "synced" }));
         broadcastPresence(jam.id);
         broadcastCursors(jam.id);
@@ -1673,8 +1714,8 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
     }
 
     if (msg.type === "chat") {
-        const refused = whyCantChat(ws, msg.body);
-        if (refused) ws.send(JSON.stringify({ type: "error", code: "chat_refused", message: refused, body: msg.body }));
+        const refused = whyCantChat(jamId, me.id, msg.body);
+        if (refused) ws.send(JSON.stringify({ type: "error", code: "chat_refused", message: refused, body: String(msg.body).slice(0, MAX_CHAT_LENGTH) }));
         else postChat(jamId, me.id, msg.body.trim());
         return;
     }
@@ -1783,6 +1824,7 @@ app.get("/ws", upgradeWebSocket(() => ({
         connectionUser.delete(ws);
         connectionCursor.delete(ws);
         lastHeard.delete(ws);
+        backlog.delete(ws);
         if (jamId) {
             const room = rooms.get(jamId);
             if (room) {

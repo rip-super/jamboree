@@ -120,6 +120,20 @@ db.exec(`
 `);
 
 db.exec(`
+    CREATE TABLE IF NOT EXISTS snapshot_versions (
+        jam_id TEXT NOT NULL,
+        file_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        hash TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (jam_id, file_id, version)
+    )
+`);
+db.exec("CREATE INDEX IF NOT EXISTS snapshot_versions_by_hash ON snapshot_versions (jam_id, hash)");
+
+db.exec(`INSERT OR IGNORE INTO snapshot_versions (jam_id, file_id, version, hash, created_at) SELECT jam_id, file_id, 1, hash, updated_at FROM snapshots`);
+
+db.exec(`
     CREATE TABLE IF NOT EXISTS edit_log (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         jam_id TEXT NOT NULL,
@@ -496,8 +510,9 @@ function currentState(file: LiveFile): Uint8Array {
 const insertOrBumpBlob = db.prepare(
     "INSERT INTO blobs (hash, data, stored_bytes, ref_count, gzip, size) VALUES (?, ?, ?, 1, 1, ?) ON CONFLICT(hash) DO UPDATE SET ref_count = ref_count + 1"
 );
-const decrementBlob = db.prepare("UPDATE blobs SET ref_count = ref_count - 1 WHERE hash = ?");
-const deleteEmptyBlob = db.prepare("DELETE FROM blobs WHERE hash = ? AND ref_count <= 0");
+const insertSnapshotVersion = db.prepare(
+    "INSERT INTO snapshot_versions (jam_id, file_id, version, hash, created_at) SELECT ?, ?, COALESCE(MAX(version), 0) + 1, ?, ? FROM snapshot_versions WHERE jam_id = ? AND file_id = ?"
+);
 const upsertPointer = db.prepare(
     "INSERT INTO snapshots (jam_id, file_id, hash, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(jam_id, file_id) DO UPDATE SET hash=excluded.hash, updated_at=excluded.updated_at"
 );
@@ -508,26 +523,15 @@ function hashOf(data: Buffer): string {
     return createHash("sha256").update(data).digest("hex");
 }
 
-function releaseBlob(hash: string) {
-    decrementBlob.run(hash);
-    deleteEmptyBlob.run(hash);
-}
+const storeSnapshot = db.transaction((jamId: string, fileId: string, hash: string, gzipped: Buffer, size: number) => {
+    const current = getPointer.get(jamId, fileId) as { hash: string } | undefined;
+    if (current?.hash === hash) return;
 
-function storeSnapshot(jamId: string, fileId: string, hash: string, gzipped: Buffer, size: number) {
-    const oldPointer = getPointer.get(jamId, fileId) as { hash: string } | undefined;
-    if (oldPointer?.hash === hash) return;
-
+    const now = Date.now();
     insertOrBumpBlob.run(hash, gzipped, gzipped.length, size);
-    upsertPointer.run(jamId, fileId, hash, Date.now());
-    if (oldPointer) releaseBlob(oldPointer.hash);
-}
-
-function removeSnapshot(jamId: string, fileId: string) {
-    const pointer = getPointer.get(jamId, fileId) as { hash: string } | undefined;
-    if (!pointer) return;
-    deletePointer.run(jamId, fileId);
-    releaseBlob(pointer.hash);
-}
+    insertSnapshotVersion.run(jamId, fileId, hash, now, jamId, fileId);
+    upsertPointer.run(jamId, fileId, hash, now);
+});
 
 type Peer = { send(d: any): void };
 
@@ -572,7 +576,7 @@ function purgeFile(jamId: string, room: JamRoom, fileId: string) {
     if (room.live.delete(fileId)) room.purged.add(fileId);
     room.snapshots.delete(fileId);
     deleteLive.run(jamId, fileId);
-    removeSnapshot(jamId, fileId);
+    deletePointer.run(jamId, fileId);
 }
 
 // a rename can arrive after someone else's delete already purged the file, so its text comes back from the log
@@ -651,7 +655,7 @@ function loadRoom(jamId: string): JamRoom {
         "SELECT s.file_id as file_id, s.hash as hash, b.size as size FROM snapshots s JOIN blobs b ON b.hash = s.hash WHERE s.jam_id = ?"
     ).all(jamId) as { file_id: string; hash: string; size: number | null }[]) {
         if (room.files.get(row.file_id)?.kind !== "snapshot") {
-            removeSnapshot(jamId, row.file_id);
+            deletePointer.run(jamId, row.file_id);
             continue;
         }
         room.snapshots.set(row.file_id, { hash: row.hash, size: row.size ?? 0 });
@@ -1018,7 +1022,7 @@ app.get("/jams/:id/stats", (c) => {
     if (!membershipOf.get(jamId, user.id)) return c.json({ error: "no such jam" }, 404);
     const live = (db.prepare("SELECT COALESCE(SUM(LENGTH(state)),0) as b FROM live_docs WHERE jam_id=?").get(jamId) as { b: number }).b;
     const snap = (db.prepare(
-        "SELECT COALESCE(SUM(b.stored_bytes),0) as b FROM snapshots s JOIN blobs b ON b.hash = s.hash WHERE s.jam_id=?"
+        "SELECT COALESCE(SUM(stored_bytes),0) as b FROM blobs WHERE hash IN (SELECT hash FROM snapshot_versions WHERE jam_id=?)"
     ).get(jamId) as { b: number }).b;
     const log = (db.prepare("SELECT COALESCE(SUM(LENGTH(payload)),0) as b FROM edit_log WHERE jam_id=?").get(jamId) as { b: number }).b;
     const checkpointBytes = (db.prepare("SELECT COALESCE(SUM(LENGTH(state)),0) as b FROM checkpoints WHERE jam_id=?").get(jamId) as { b: number }).b;
@@ -1041,7 +1045,7 @@ app.get("/jams/:id/files/:fileId/replay", (c) => {
 
 const SHA256 = /^[0-9a-f]{64}$/;
 const getBlob = db.prepare("SELECT data, gzip FROM blobs WHERE hash = ?");
-const jamHasBlob = db.prepare("SELECT 1 FROM snapshots WHERE jam_id = ? AND hash = ? LIMIT 1");
+const jamHasBlob = db.prepare("SELECT 1 FROM snapshot_versions WHERE jam_id = ? AND hash = ? LIMIT 1");
 
 app.put("/jams/:id/files/:fileId/snapshot", async (c) => {
     const user = userFromRequest(c);

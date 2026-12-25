@@ -276,6 +276,7 @@
         <section class="section">
             <button class="btn btn-secondary btn-block" data-action="leaveJam">Leave jam</button>
             <p class="muted small">Your files stay in this folder. They just stop syncing.</p>
+            ${isOwner ? `<button class="btn-link small" data-action="deleteJam">Delete jam for everyone</button>` : ""}
         </section>`;
     }
 

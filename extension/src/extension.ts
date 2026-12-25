@@ -506,7 +506,7 @@ interface SyncSession extends vscode.Disposable {
 interface SyncHooks {
     quiet: boolean;
     onUnauthorized(): void;
-    onJamGone(reason: "deleted" | "not_member" | "banned"): void,
+    onJamGone(reason: "deleted" | "not_member" | "banned", deletedBy?: string): void,
     onOutdated(): void;
     onRoleChanged(role: string): void;
     onConnection(state: Connection): void;
@@ -1718,7 +1718,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         }
 
         if (msg.type === "error") {
-            if (msg.code === "no_such_jam") hooks.onJamGone("deleted");
+            if (msg.code === "no_such_jam") hooks.onJamGone("deleted", msg.deletedBy);
             else if (msg.code === "not_a_member") hooks.onJamGone(msg.banned ? "banned" : "not_member");
             else if (msg.code === "unauthorized") {
                 shutdown();
@@ -1967,6 +1967,7 @@ interface SidebarActions {
     leaveJam(): Promise<void>;
     manageMembers(userId?: string): Promise<void>;
     renameJam(): Promise<void>;
+    deleteJam(): Promise<void>;
     toggleLock(): Promise<void>;
     chooseDefaultRole(): Promise<void>;
     newInviteCode(): Promise<void>;
@@ -1989,6 +1990,7 @@ type Incoming =
     | { type: "leaveJam" }
     | { type: "manageMembers"; userId?: string }
     | { type: "renameJam" }
+    | { type: "deleteJam" }
     | { type: "toggleLock" }
     | { type: "chooseDefaultRole" }
     | { type: "newInviteCode" }
@@ -2063,6 +2065,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
             case "leaveJam": return this.actions.leaveJam();
             case "manageMembers": return this.actions.manageMembers(msg.userId);
             case "renameJam": return this.actions.renameJam();
+            case "deleteJam": return this.actions.deleteJam();
             case "toggleLock": return this.actions.toggleLock();
             case "chooseDefaultRole": return this.actions.chooseDefaultRole();
             case "newInviteCode": return this.actions.newInviteCode();
@@ -2195,6 +2198,7 @@ export function activate(context: vscode.ExtensionContext) {
         leaveJam: () => leaveJam(),
         manageMembers: (userId) => manageMembers(userId),
         renameJam: () => renameJam(),
+        deleteJam: () => deleteJam(),
         toggleLock: () => toggleLock(),
         chooseDefaultRole: () => chooseDefaultRole(),
         newInviteCode: () => newInviteCode(),
@@ -2353,7 +2357,7 @@ export function activate(context: vscode.ExtensionContext) {
                 changed();
                 retrySoon(binding);
             },
-            onJamGone: (reason) => {
+            onJamGone: (reason, deletedBy) => {
                 session?.dispose();
                 session = null;
                 if (leaving) {
@@ -2367,7 +2371,7 @@ export function activate(context: vscode.ExtensionContext) {
                 changed();
                 void refreshJams();
                 vscode.window.showErrorMessage(reason === "deleted"
-                    ? `jamboree: "${binding.name}" no longer exists on the server, so you've been disconnected. Your files are untouched.`
+                    ? `jamboree: ${deletedBy ? `${deletedBy} deleted "${binding.name}"` : `"${binding.name}" no longer exists on the server`}, so it isn't syncing anymore. Your copy is still at ${displayPath(f.uri)}.`
                     : reason === "banned"
                     ? `jamboree: you've been banned from "${binding.name}", so you've been disconnected. Your files are untouched.`
                     : `jamboree: you're not a member of "${binding.name}" anymore, so you've been disconnected. Your files are untouched. Ask for a new invite to rejoin.`);
@@ -2602,7 +2606,7 @@ export function activate(context: vscode.ExtensionContext) {
         const pick = isOwner()
             ? await vscode.window.showWarningMessage(
                 `You own "${jam.name}", so you can't leave it. Disconnect this folder instead?`,
-                { modal: true, detail: "Your files stay here, they just stop syncing. You can open the jam again from Your jams. To leave for good, make someone else the owner first." },
+                { modal: true, detail: "Your files stay here, they just stop syncing. You can open the jam again from Your jams. To leave for good, make someone else the owner first, or delete the jam." },
                 "Just Disconnect",
             )
             : await vscode.window.showWarningMessage(
@@ -2707,6 +2711,29 @@ export function activate(context: vscode.ExtensionContext) {
         const name = (await vscode.window.showInputBox({ prompt: "Rename the jam for everyone", value: current?.name }))?.trim();
         if (!name || name === current?.name) return;
         if (await ownerRequest("PATCH", "", { name })) vscode.window.showInformationMessage(`jamboree: renamed the jam to "${name}"`);
+    }
+
+    async function deleteJam() {
+        if (!current || !folder) return;
+        const { name } = current;
+        const typed = await vscode.window.showInputBox({
+            title: `Delete "${name}" for everyone?`,
+            prompt: "This removes the jam and its history from the server for good. Everyone keeps the files on their own computer. Type the jam's name to confirm.",
+            placeHolder: name,
+            validateInput: (value) => value.trim() === name ? null : `Type "${name}" to delete it`,
+        });
+        if (typed?.trim() !== name) return;
+
+        leaving = true;
+        try {
+            if (!await ownerRequest("DELETE", "")) return;
+        } finally {
+            leaving = false;
+            changed();
+        }
+        await disconnectFolder(folder);
+        void refreshJams();
+        vscode.window.showInformationMessage(`jamboree: deleted "${name}". Your files are still here.`);
     }
 
     async function manageBans() {
@@ -3000,6 +3027,7 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.commands.registerCommand("jamboree.leaveJam", leaveJam),
         vscode.commands.registerCommand("jamboree.manageMembers", () => manageMembers()),
         vscode.commands.registerCommand("jamboree.renameJam", renameJam),
+        vscode.commands.registerCommand("jamboree.deleteJam", deleteJam),
         vscode.commands.registerCommand("jamboree.lockJam", toggleLock),
         vscode.commands.registerCommand("jamboree.unlockJam", toggleLock),
         vscode.commands.registerCommand("jamboree.newInviteCode", newInviteCode),

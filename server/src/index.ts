@@ -609,6 +609,8 @@ function hashOf(data: Buffer): string {
 const decrementBlob = db.prepare("UPDATE blobs SET ref_count = ref_count - 1 WHERE hash = ?");
 const deleteEmptyBlob = db.prepare("DELETE FROM blobs WHERE hash = ? AND ref_count <= 0");
 const deleteSnapshotVersion = db.prepare("DELETE FROM snapshot_versions WHERE jam_id = ? AND file_id = ? AND version = ?");
+const deleteLastBlob = db.prepare("DELETE FROM blobs WHERE hash = ? AND ref_count <= 1");
+const versionHashes = db.prepare("SELECT hash FROM snapshot_versions WHERE jam_id = ?");
 const jamHasBlob = db.prepare("SELECT 1 FROM snapshot_versions WHERE jam_id = ? AND hash = ? LIMIT 1");
 const replacedVersions = db.prepare(`
     SELECT v.file_id, v.version, v.hash, b.stored_bytes
@@ -650,6 +652,16 @@ function dropReplacedVersions(jamId: string, bytesToFree: number): number {
     }
     return freed;
 }
+
+const deleteJam = db.transaction((jamId: string) => {
+    for (const { hash } of versionHashes.all(jamId) as { hash: string }[]) {
+        if (deleteLastBlob.run(hash).changes === 0) decrementBlob.run(hash);
+    }
+    for (const table of ["trees", "live_docs", "snapshots", "snapshot_versions", "edit_log", "clients", "checkpoints", "bans", "members"]) {
+        db.prepare(`DELETE FROM ${table} WHERE jam_id = ?`).run(jamId);
+    }
+    db.prepare("DELETE FROM jams WHERE id = ?").run(jamId);
+});
 
 const storeSnapshot = db.transaction((jamId: string, fileId: string, hash: string, gzipped: Buffer, size: number) => {
     const current = getPointer.get(jamId, fileId) as { hash: string } | undefined;
@@ -1270,6 +1282,22 @@ app.patch("/jams/:id", ownerOnly, async (c) => {
 
     updateJam.run(name.trim(), Number(locked), defaultRole, jamId);
     broadcastPresence(jamId);
+    return c.json({ ok: true });
+});
+
+app.delete("/jams/:id", ownerOnly, (c) => {
+    const jamId = c.req.param("id");
+    const { name } = userFromRequest(c) as User;
+    flushLog();
+    deleteJam(jamId);
+    rooms.delete(jamId);
+    for (const [ws, jam] of connectionJam) {
+        if (jam !== jamId) continue;
+        connectionJam.delete(ws);
+        ws.send(JSON.stringify({ type: "error", code: "no_such_jam", message: "this jam was deleted", deletedBy: name }));
+        ws.close(4001, "deleted");
+    }
+    console.log(`jam ${jamId} deleted by its owner`);
     return c.json({ ok: true });
 });
 

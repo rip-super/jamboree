@@ -38,7 +38,7 @@ const SHA256 = /^[0-9a-f]{64}$/;
 const gzipAsync = promisify(gzip);
 const HEARTBEAT_MS = 30_000;
 
-const PROTOCOL_VERSION = 4;
+const PROTOCOL_VERSION = 5;
 const ROLE_CHANGED = 4002;
 
 const IGNORE = ["node_modules", ".git", ".vscode", ".jamboree"];
@@ -1299,8 +1299,32 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         await syncToEditor(entry.id);
     }
 
+    async function syncMovedFile(path: string, entry: TreeEntry, state?: Uint8Array) {
+        if (entry.kind === "snapshot") {
+            uploadWhenSettled(entry.id);
+            return;
+        }
+        const bytes = await readLocal(path);
+        const ydoc = docs.get(entry.id);
+        if (!bytes || !ydoc || stopped || entryAt(path)?.id !== entry.id) return;
+        if (state && classify(path, bytes) === "snapshot") {
+            addToTree([[path, bytes]]);
+            return;
+        }
+        const text = decoder.decode(bytes);
+        if (state) {
+            const mirror = new Y.Doc();
+            mirror.clientID = ydoc.clientID;
+            mergeInto(mirror, state);
+            replaceText(mirror.getText("content"), text);
+            mergeInto(ydoc, Y.encodeStateAsUpdate(mirror, Y.encodeStateVector(ydoc)), "tool");
+            mirror.destroy();
+        }
+        if (ydoc.getText("content").toString() !== text) await syncToEditor(entry.id);
+    }
+
     function applyRemoteTree(changes: Map<string, { action: "add" | "update" | "delete"; oldValue: unknown }>, before: Map<string, string>) {
-        const moves: [string, string, TreeEntry][] = [];
+        const moves: [from: string, to: string, entry: TreeEntry, state?: Uint8Array][] = [];
         const replaced: [string, TreeEntry, TreeEntry][] = [];
         const created: [string, TreeEntry][] = [];
         const gone: [string, TreeEntry][] = [];
@@ -1310,7 +1334,11 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             const old = isTreeEntry(change.oldValue) ? change.oldValue : undefined;
             if (entry) {
                 const from = before.get(entry.id);
-                if (from !== undefined && from !== path && entryAt(from)?.id !== entry.id) moves.push([from, path, entry]);
+                if (from !== undefined && from !== path && entryAt(from)?.id !== entry.id) {
+                    const doc = syncing.has(entry.id) ? undefined : docs.get(entry.id);
+                    moves.push([from, path, entry, doc && Y.encodeStateAsUpdate(doc)]);
+                    markRenaming(from);
+                }
                 else if (from === path) continue;
                 else if (old && old.id !== entry.id && !pathOfId.has(old.id)) replaced.push([path, old, entry]);
                 else created.push([path, entry]);
@@ -1320,9 +1348,14 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         }
 
         queueDiskWork(async () => {
-            for (const [from, to, entry] of moves) {
+            for (const [from, to, entry, state] of moves) {
                 await keepOwnVersion(to);
-                if (!await moveOnDisk(from, to)) await materialize(to, entry);
+                const document = openDocument(from);
+                if (!readOnly && document?.isDirty) await document.save();
+                const moved = await moveOnDisk(from, to);
+                unmarkRenaming(from);
+                if (!moved) await materialize(to, entry);
+                else if (!readOnly) await syncMovedFile(to, entry, state);
             }
             for (const [path, old, entry] of replaced) await replaceLocal(path, old, entry);
             for (const [path, entry] of created) await materialize(path, entry);
@@ -1595,7 +1628,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
 
         watcher.onDidCreate(loadFromDisk);
 
-        watcher.onDidChange(async (uri) => {
+        const takeDiskChange = async (uri: vscode.Uri) => {
             const path = relPath(uri);
             if (!path) return;
 
@@ -1633,7 +1666,9 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             if (ytext.toString() !== text) {
                 ydoc.transact(() => replaceText(ytext, text), "tool");
             }
-        });
+        };
+
+        watcher.onDidChange(takeDiskChange);
 
         watcher.onDidDelete((uri) => {
             const path = relPath(uri);
@@ -1653,13 +1688,20 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                     if (to) markRenaming(to);
                 }
             }),
-            vscode.workspace.onDidRenameFiles((e) => {
+            vscode.workspace.onDidRenameFiles(async (e) => {
                 for (const { oldUri, newUri } of e.files) {
                     const from = relPath(oldUri);
                     const to = relPath(newUri);
                     if (from) renameInTree(from, to);
                     if (from) unmarkRenaming(from);
                     if (to) unmarkRenaming(to);
+                }
+                for (const { newUri } of e.files) {
+                    const to = relPath(newUri);
+                    for (const path of to ? treePathsUnder(to) : []) {
+                        if (openDocument(path)?.isDirty) scheduleSave(path);
+                        await takeDiskChange(vscode.Uri.joinPath(folder.uri, path));
+                    }
                 }
             }),
             vscode.workspace.onDidOpenTextDocument((doc) => {
@@ -2749,7 +2791,7 @@ export function activate(context: vscode.ExtensionContext) {
             title: `Delete "${name}" for everyone?`,
             prompt: "This removes the jam and its history from the server for good. Everyone keeps the files on their own computer. Type the jam's name to confirm.",
             placeHolder: name,
-            validateInput: (value) => value.trim() === name ? null : withoutLinks(`Type "${name}" to delete it`),
+            validateInput: (value) => value.trim() === name ? null : withoutLinks(`This deletes the jam and its history for everyone, for good. Type "${name}" to confirm.`),
         });
         if (typed?.trim() !== name) return;
 

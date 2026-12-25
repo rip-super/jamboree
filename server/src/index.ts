@@ -943,6 +943,7 @@ function dropRoomIfEmpty(jamId: string) {
 }
 
 const MIN_PROTOCOL = 4;
+const MIN_VIEWER_PROTOCOL = 5;
 const ALWAYS_LOCAL = new Set(["node_modules", ".git", ".vscode", ".jamboree"]);
 
 function comparableSegment(segment: string): string {
@@ -1491,6 +1492,11 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
         const member = membershipOf.get(jam.id, me.id) as { role: string } | undefined;
         if (!member) {
             sendNotMember(ws, jam.id, me.id);
+            return;
+        }
+        if (member.role === "viewer" && msg.protocol < MIN_VIEWER_PROTOCOL) {
+            sendError(ws, "outdated", "update Jamboree to join as a viewer");
+            ws.close(4000, "outdated");
             return;
         }
         if (connectionJam.has(ws)) {

@@ -47,13 +47,13 @@ const EXCLUDE = `**/{${IGNORE.join(",")}}/**`;
 const ALWAYS_LOCAL = new Set(["node_modules", ".git", ".vscode", ".jamboree"]);
 let gitignores = new Map<string, Ignore | null>();
 
-function isGitignored(path: string): boolean {
+function isGitignored(path: string, rules = gitignores): boolean {
     const parts = path.split("/");
     for (let end = 1; end <= parts.length; end++) {
         let ignored = false;
         for (let start = 0; start < end; start++) {
             const target = parts.slice(start, end).join("/") + (end < parts.length ? "/" : "");
-            const result = gitignores.get(parts.slice(0, start).join("/"))?.test(target);
+            const result = rules.get(parts.slice(0, start).join("/"))?.test(target);
             if (result?.ignored) ignored = true;
             else if (result?.unignored) ignored = false;
         }
@@ -338,7 +338,32 @@ function classify(path: string, bytes: Uint8Array): FileKind {
 function isIgnored(path: string): boolean {
     if (path === "jam.json") return false;
     if (!isSafePath(path) || isAlwaysLocal(path)) return true;
-    return isGitignored(path) || jamConfig.local.ignores(path);
+    return ignoredBy({ gitignores, local: jamConfig.local }, path);
+}
+
+interface ShareRules { gitignores: Map<string, Ignore | null>; local: Ignore }
+type RuleFiles = Record<string, string>;
+interface TrustedRules { versions: RuleFiles[]; declined?: string }
+
+const TRUSTED_RULES_KEY = "jamboree.trustedRules";
+const MAX_RULE_VERSIONS = 50;
+const RULES_SETTLE_MS = 2000;
+
+function ignoredBy(rules: ShareRules, path: string): boolean {
+    return isGitignored(path, rules.gitignores) || rules.local.ignores(path);
+}
+
+function configPatterns(value: unknown): string[] {
+    return (Array.isArray(value) ? value : [value]).filter((pattern) => typeof pattern === "string");
+}
+
+function parseRules(files: RuleFiles): ShareRules {
+    const rules: ShareRules = { gitignores: new Map(), local: ignoreLib() };
+    for (const [path, text] of Object.entries(files)) {
+        if (isGitignoreFile(path)) rules.gitignores.set(parentDir(path), ignoreLib().add(text));
+        else try { rules.local.add(configPatterns(JSON.parse(text).local)); } catch { }
+    }
+    return rules;
 }
 
 const WINDOWS_RESERVED_NAMES = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/;
@@ -754,8 +779,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         }
         try {
             const parsed = JSON.parse(decoder.decode(bytes));
-            const patterns = (value: unknown) => (Array.isArray(value) ? value : value === undefined ? [] : [value]).filter((p) => typeof p === "string");
-            jamConfig = { snapshot: patterns(parsed.snapshot), local: ignoreLib().add(patterns(parsed.local)) };
+            jamConfig = { snapshot: configPatterns(parsed.snapshot), local: ignoreLib().add(configPatterns(parsed.local)) };
         } catch {
             showWarning("jamboree: jam.json isn't valid JSON, so new changes in it are being ignored. Files it should keep on your computer might get shared.");
         }
@@ -776,6 +800,79 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     async function reloadRules(path: string) {
         if (path === "jam.json") await loadJamConfig();
         if (isGitignoreFile(path)) await loadGitignore(parentDir(path));
+        if (path === "jam.json" || isGitignoreFile(path)) reviewRulesSoon();
+    }
+
+    let trusted: TrustedRules | undefined = context.globalState.get<Record<string, TrustedRules>>(TRUSTED_RULES_KEY, {})[jam.jamId];
+    let trustedRules = trusted?.versions.map(parseRules) ?? [];
+    let rulesTimer: NodeJS.Timeout | undefined;
+    let askingToShare = false;
+
+    function trust(rules: TrustedRules) {
+        trusted = rules;
+        trustedRules = rules.versions.map(parseRules);
+        const all = context.globalState.get<Record<string, TrustedRules>>(TRUSTED_RULES_KEY, {});
+        void context.globalState.update(TRUSTED_RULES_KEY, { ...all, [jam.jamId]: rules });
+    }
+
+    function heldBack(path: string): boolean {
+        return path !== "jam.json" && trustedRules.some((rules) => ignoredBy(rules, path));
+    }
+
+    function staysPrivate(path: string): boolean {
+        return isIgnored(path) || (!entryAt(path) && heldBack(path));
+    }
+
+    async function filesOnDisk(): Promise<string[]> {
+        const uris = await vscode.workspace.findFiles(new vscode.RelativePattern(folder, "**/*"), EXCLUDE);
+        return uris.map(relPath).filter((path): path is string => path !== null);
+    }
+
+    async function readRuleFiles(found: string[]): Promise<RuleFiles> {
+        const files: RuleFiles = {};
+        for (const path of found.filter((p) => p === "jam.json" || isGitignoreFile(p)).sort()) {
+            const bytes = await readLocal(path);
+            if (bytes) files[path] = decoder.decode(bytes);
+        }
+        return files;
+    }
+
+    function reviewRulesSoon() {
+        clearTimeout(rulesTimer);
+        if (!stopped) rulesTimer = setTimeout(() => void reviewRules(), RULES_SETTLE_MS);
+    }
+
+    async function reviewRules(approved = new Set<string>()) {
+        if (stopped || readOnly || askingToShare || !trusted) return;
+        const found = await filesOnDisk();
+        const files = await readRuleFiles(found);
+        if (stopped || askingToShare) return;
+        const now = parseRules(files);
+        const exposed = found.filter((path) => isSafePath(path) && !isAlwaysLocal(path)
+            && !isOurs(path, entryAt(path)?.id ?? "") && heldBack(path) && !ignoredBy(now, path));
+
+        if (exposed.every((path) => approved.has(path))) {
+            trust({ versions: [files] });
+            for (const path of exposed) await loadFromDisk(vscode.Uri.joinPath(folder.uri, path));
+            return;
+        }
+
+        const version = JSON.stringify(files);
+        if (version === trusted.declined) return;
+        if (!trusted.versions.some((known) => JSON.stringify(known) === version)) {
+            trust({ ...trusted, versions: [...trusted.versions, files].slice(0, MAX_RULE_VERSIONS) });
+        }
+        const more = exposed.length - 3;
+        const names = exposed.slice(0, 3).join(", ") + (more > 0 ? ` and ${more} more` : "");
+        askingToShare = true;
+        const pick = await showWarning(
+            `jamboree: the ignore rules changed, so ${names} would now be shared with everyone in "${jam.name}". Share ${exposed.length === 1 ? "it" : "them"}?`,
+            "Share", "Keep Private",
+        );
+        askingToShare = false;
+        if (stopped || !pick) return;
+        if (pick === "Keep Private") trust({ ...trusted, declined: version });
+        await reviewRules(new Set(pick === "Share" ? exposed : []));
     }
 
     function scheduleSave(path: string) {
@@ -1547,7 +1644,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 touchBaseline(p, null);
                 if (!entry) continue;
                 const target = to === null ? null : to + p.slice(from.length);
-                if (target === null || isIgnored(target)) {
+                if (target === null || staysPrivate(target)) {
                     forget(entry.id);
                     continue;
                 }
@@ -1694,7 +1791,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     async function seedFromEditor(path: string, document: vscode.TextDocument) {
         if (entryAt(path)) return;
         await loadGitignoresAbove(path);
-        if (stopped || isIgnored(path) || entryAt(path) || isRenaming(path)) return;
+        if (stopped || staysPrivate(path) || entryAt(path) || isRenaming(path)) return;
         addToTree([[path, encoder.encode(document.getText())]]);
     }
 
@@ -1703,7 +1800,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         if (!path) return;
         await reloadRules(path);
         await loadGitignoresAbove(path);
-        if (isIgnored(path) || entryAt(path) || isRenaming(path)) return;
+        if (staysPrivate(path) || entryAt(path) || isRenaming(path)) return;
 
         try {
             if ((await vscode.workspace.fs.stat(uri)).type === vscode.FileType.Directory) {
@@ -1766,14 +1863,14 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         if (stopped) return;
         await setReadOnly(context, folder, readOnly);
 
-        const localUris = await vscode.workspace.findFiles(new vscode.RelativePattern(folder, "**/*"), EXCLUDE);
-        const localPaths = new Set(localUris.map(relPath).filter((path): path is string => path !== null));
+        const localPaths = new Set(await filesOnDisk());
+        if (!trusted) trust({ versions: [await readRuleFiles([...localPaths])] });
         const localBytes = new Map<string, Uint8Array>();
         const readErrors = new Set<string>();
         for (const path of new Set([...localPaths, ...Object.keys(liveBaseline), ...remotes.keys()])) {
             await loadGitignoresAbove(path);
             const uri = jamUri(path);
-            if (!uri || isIgnored(path)) continue;
+            if (!uri || staysPrivate(path)) continue;
             try {
                 localBytes.set(path, await vscode.workspace.fs.readFile(uri));
             } catch (err) {
@@ -1789,7 +1886,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             if (!base.id || remotes.get(path)?.entry.id === base.id) continue;
             const target = pathOfId.get(base.id);
             const bytes = localBytes.get(path);
-            if (!target || !bytes || localBytes.has(target) || liveBaseline[target] || isIgnored(target)) continue;
+            if (!target || !bytes || localBytes.has(target) || liveBaseline[target] || staysPrivate(target)) continue;
             if (!await moveOnDisk(path, target)) continue;
             localBytes.set(target, bytes);
             localBytes.delete(path);
@@ -1864,7 +1961,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         const allPaths = new Set([...localBytes.keys(), ...remotes.keys(), ...Object.keys(liveBaseline)]);
         for (const path of allPaths) {
             if (stopped) return;
-            if (isIgnored(path)) {
+            if (staysPrivate(path)) {
                 const mine = liveBaseline[path] ? await readLocal(path) : null;
                 if (mine && hashBytes(mine) !== liveBaseline[path].hash) delete liveBaseline[path];
                 continue;
@@ -1935,6 +2032,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         if (stopped) return;
         await loadJamConfig();
         for (const path of paths.keys()) if (isGitignoreFile(path)) await loadGitignore(parentDir(path));
+        reviewRulesSoon();
         await flushBaselineNow();
         if (conflicts > 0) {
             showWarning(
@@ -1965,7 +2063,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             if (applyingDisk.has(path) || isRenaming(path)) return;
 
             const entry = entryAt(path);
-            if (isIgnored(path)) {
+            if (staysPrivate(path)) {
                 if (!entry || openDocument(path) || syncing.has(entry.id)) return;
                 const local = await readLocal(path);
                 if (local && ![writtenHash.get(path), liveBaseline[path]?.hash].includes(hashBytes(local))) touchBaseline(path, null);
@@ -2050,7 +2148,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 const path = relPath(e.document.uri);
                 if (!path || isRenaming(path)) return;
                 const entry = entryAt(path);
-                if (isIgnored(path)) {
+                if (staysPrivate(path)) {
                     if (entry && e.contentChanges.length > 0 && !syncing.has(entry.id)) touchBaseline(path, null);
                     return;
                 }
@@ -2080,7 +2178,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
 
         for (const doc of vscode.workspace.textDocuments) {
             const path = relPath(doc.uri);
-            const entry = path && doc.isDirty && !isIgnored(path) ? entryAt(path) : undefined;
+            const entry = path && doc.isDirty && !staysPrivate(path) ? entryAt(path) : undefined;
             if (!path || entry?.kind !== "live" || syncing.has(entry.id) || !isOurs(path, entry.id)) continue;
             const { ydoc, ytext } = getDoc(entry.id);
             ydoc.transact(() => replaceText(ytext, doc.getText()), "tool");
@@ -2234,6 +2332,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         clearInterval(heartbeat);
         clearTimeout(drawTimer);
         clearTimeout(cursorTimer);
+        clearTimeout(rulesTimer);
         hooks.onFiles({});
         if (followed) follow(null);
         for (const timer of saveTimers.values()) clearTimeout(timer);

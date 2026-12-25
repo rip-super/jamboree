@@ -642,6 +642,26 @@ code,
     overflow-wrap: anywhere;
 }
 
+.chat-ref {
+    display: inline;
+    font-family: var(--vscode-editor-font-family);
+    text-align: left;
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+.count:not(:empty) {
+    display: inline-block;
+    min-width: 16px;
+    padding: 0 4px;
+    border-radius: 8px;
+    background: var(--vscode-badge-background);
+    color: var(--vscode-badge-foreground);
+    font-size: 10px;
+    line-height: 16px;
+    text-align: center;
+}
+
 .chat-system {
     margin: 8px 0;
     text-align: center;

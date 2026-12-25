@@ -16,8 +16,10 @@
     const drafts = {};
     const saved = vscode.getState() ?? {};
     let tab = saved.tab === "chat" ? "chat" : "jam";
-    /** @type {{ messages: any[], people: Record<string, any> }} */
-    let chat = { messages: [], people: {} };
+    /** @type {{ messages: any[], people: Record<string, any>, unread: number }} */
+    let chat = { messages: [], people: {}, unread: 0 };
+    /** @type {boolean | null} */
+    let wasOpen = null;
     let chatHtml = "";
     let stickToEnd = true;
     const chatList = /** @type {HTMLElement} */ (document.getElementById("chat-list"));
@@ -297,7 +299,19 @@
     function renderTabs() {
         const button = (/** @type {string} */ id, /** @type {string} */ label) =>
             `<button id="tab-${id}" class="tab" role="tab" aria-selected="${tab === id}" data-action="tab" data-tab="${id}">${label}</button>`;
-        return `<div class="tabs" role="tablist" aria-label="Jamboree">${button("jam", "Jam")}${button("chat", "Chat")}</div>`;
+        return `<div class="tabs" role="tablist" aria-label="Jamboree">${button("jam", "Jam")}${button("chat", `Chat <span id="chat-unread" class="count"></span>`)}</div>`;
+    }
+
+    function showUnread() {
+        const count = document.getElementById("chat-unread");
+        if (!count) return;
+        count.textContent = chat.unread ? String(chat.unread) : "";
+        count.title = chat.unread ? `${chat.unread} unread` : "";
+    }
+
+    function renderBody(/** @type {string} */ body) {
+        return esc(body).replace(/`([^`\n]+):(\d{1,7})(?:-(\d{1,7}))?`/g, (_, path, from, to) =>
+            `<button class="btn-link chat-ref" data-action="openCodeRef" data-path="${path}" data-from="${from}" data-to="${to ?? from}">${path}:${from}${to ? `-${to}` : ""}</button>`);
     }
 
     function saveView() {
@@ -319,7 +333,7 @@
             const continues = last && !last.system && last.userId === m.userId && m.at - last.at < CHAT_GROUP_MS;
             last = m;
             if (m.system) return `<p class="chat-system muted small" title="${esc(formatTime(m.at))}">${esc(author.name)} ${esc(m.body)}</p>`;
-            const body = `<div class="chat-body">${esc(m.body)}</div>`;
+            const body = `<div class="chat-body">${renderBody(m.body)}</div>`;
             if (continues) return body;
             return `<div class="chat-author">${avatar(author, "sm")}<span class="person-name">${esc(author.name)}</span><span class="muted small">${esc(formatTime(m.at))}</span></div>${body}`;
         }).join("") || `<p class="chat-system muted small">No messages yet. Say hi!</p>`;
@@ -329,6 +343,11 @@
         const open = !!state.jam && (!!state.me || state.serverReachable) && tab === "chat";
         const opening = open && !document.body.classList.contains("is-chatting");
         document.body.classList.toggle("is-chatting", open);
+        showUnread();
+        if (open !== wasOpen) {
+            wasOpen = open;
+            vscode.postMessage({ type: "viewingChat", open });
+        }
         if (!open) return;
 
         const connected = state.connection === "connected";
@@ -522,7 +541,7 @@
         if (t.id === "join-code" && joinError) { joinError = ""; render(); }
     });
 
-    app.addEventListener("click", (e) => {
+    document.addEventListener("click", (e) => {
         const btn = /** @type {HTMLElement | null} */ ((/** @type {HTMLElement} */ (e.target)).closest("[data-action]"));
         if (!btn) return;
         const action = btn.dataset.action;
@@ -561,6 +580,9 @@
                 return;
             case "cancelProfile":
                 editingProfile = false; profileError = ""; clearProfileDrafts(); render();
+                return;
+            case "openCodeRef":
+                vscode.postMessage({ type: "openCodeRef", path: btn.dataset.path, from: Number(btn.dataset.from), to: Number(btn.dataset.to) });
                 return;
             case "openJam":
                 vscode.postMessage({ type: "openJam", jamId: btn.dataset.jam });
@@ -641,6 +663,13 @@
         } else if (msg.type === "chat") {
             chat = msg.chat;
             if (state) renderChat();
+        } else if (msg.type === "addToMessage") {
+            tab = "chat";
+            const before = chatInput.value;
+            chatInput.value = `${before}${before && !/\s$/.test(before) ? " " : ""}${msg.text} `;
+            saveView();
+            render();
+            chatInput.focus();
         } else if (msg.type === "chatRefused") {
             if (!chatInput.value) chatInput.value = msg.body;
             chatError.textContent = `${msg.error.charAt(0).toUpperCase()}${msg.error.slice(1)}.`;

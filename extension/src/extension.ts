@@ -31,6 +31,7 @@ function wsUrl(): string {
 
 const TOKEN_KEY = "jamboree.token";
 const BINDINGS_KEY = "jamboree.bindings";
+const CHAT_READ_KEY = "jamboree.chatRead";
 
 const SNAPSHOT_SIZE_LIMIT = 2 * 1024 * 1024;
 const SNAPSHOT_SETTLE_MS = 1500;
@@ -577,6 +578,7 @@ interface SyncSession extends vscode.Disposable {
     undo(editor: vscode.TextEditor, redo: boolean): Promise<boolean>;
     follow(userId: string | null): void;
     chat(body: string): boolean;
+    pathOf(uri: vscode.Uri): string | null;
 }
 
 interface SyncHooks {
@@ -2186,6 +2188,10 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             send({ type: "chat", body });
             return true;
         },
+        pathOf(uri) {
+            const path = relPath(uri);
+            return path && entryAt(path) ? path : null;
+        },
         dispose() {
             shutdown();
             ws.close();
@@ -2347,6 +2353,9 @@ interface SidebarActions {
     leaveJam(): Promise<void>;
     follow(userId: string | null): void;
     sendChat(body: string): void;
+    viewingChat(open: boolean): void;
+    readChat(): void;
+    openCodeRef(path: string, from: number, to: number): Promise<void>;
     manageMembers(userId?: string): Promise<void>;
     renameJam(): Promise<void>;
     deleteJam(): Promise<void>;
@@ -2372,6 +2381,8 @@ type Incoming =
     | { type: "leaveJam" }
     | { type: "follow"; userId: string | null }
     | { type: "sendChat"; body: string }
+    | { type: "viewingChat"; open: boolean }
+    | { type: "openCodeRef"; path: string; from: number; to: number }
     | { type: "manageMembers"; userId?: string }
     | { type: "renameJam" }
     | { type: "deleteJam" }
@@ -2393,22 +2404,32 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     static readonly viewId = "jamboree.sidebar";
     private view: vscode.WebviewView | undefined;
     private pendingEditProfile = false;
+    private pendingText = "";
+    private ready = false;
 
     constructor(
         private readonly extensionUri: vscode.Uri,
         private readonly getState: () => SidebarState,
-        private readonly getChat: () => { messages: ChatMessage[]; people: Record<string, OnlineUser> },
+        private readonly getChat: () => { messages: ChatMessage[]; people: Record<string, OnlineUser>; unread: number },
         private readonly actions: SidebarActions,
     ) { }
 
     resolveWebviewView(view: vscode.WebviewView) {
         this.view = view;
+        this.ready = false;
         const media = vscode.Uri.joinPath(this.extensionUri, "media");
         view.webview.options = { enableScripts: true, localResourceRoots: [media] };
         view.webview.html = this.html(view.webview, media);
 
         view.webview.onDidReceiveMessage((msg: Incoming) => this.handle(msg));
-        view.onDidChangeVisibility(() => { if (view.visible) { void this.actions.refreshJams(); } });
+        view.onDidChangeVisibility(() => {
+            if (!view.visible) {
+                this.ready = false;
+                return;
+            }
+            void this.actions.refreshJams();
+            this.actions.readChat();
+        });
         view.onDidDispose(() => { this.view = undefined; });
     }
 
@@ -2445,6 +2466,18 @@ class SidebarProvider implements vscode.WebviewViewProvider {
         }
     }
 
+    async addToMessage(text: string) {
+        this.pendingText = text;
+        await vscode.commands.executeCommand(`${SidebarProvider.viewId}.focus`);
+        this.flushText();
+    }
+
+    private flushText() {
+        if (!this.pendingText || !this.ready) return;
+        void this.view?.webview.postMessage({ type: "addToMessage", text: this.pendingText });
+        this.pendingText = "";
+    }
+
     private async handle(msg: Incoming) {
         const post = (m: unknown) => this.view?.webview.postMessage(m);
         switch (msg.type) {
@@ -2452,6 +2485,8 @@ class SidebarProvider implements vscode.WebviewViewProvider {
                 this.showChat();
                 this.update();
                 this.flushEditProfile();
+                this.ready = true;
+                this.flushText();
                 void this.actions.refreshJams();
                 return;
             case "createJam": return this.actions.createJam(msg.where);
@@ -2463,6 +2498,8 @@ class SidebarProvider implements vscode.WebviewViewProvider {
             case "leaveJam": return this.actions.leaveJam();
             case "follow": return this.actions.follow(msg.userId);
             case "sendChat": return this.actions.sendChat(msg.body);
+            case "viewingChat": return this.actions.viewingChat(msg.open);
+            case "openCodeRef": return this.actions.openCodeRef(msg.path, msg.from, msg.to);
             case "manageMembers": return this.actions.manageMembers(msg.userId);
             case "renameJam": return this.actions.renameJam();
             case "deleteJam": return this.actions.deleteJam();
@@ -2537,6 +2574,9 @@ export function activate(context: vscode.ExtensionContext) {
     let following: string | null = null;
     let chat: ChatMessage[] = [];
     let chatPeople: Record<string, OnlineUser> = {};
+    let chatOpen = false;
+    let badgeCount = 0;
+    const badge = vscode.window.createTreeView("jamboree.badge", { treeDataProvider: { getChildren: () => [], getTreeItem: (item: vscode.TreeItem) => item } });
     const filesChanged = new vscode.EventEmitter<undefined>();
     let leaving = false;
     let myJams: MyJam[] | null = null;
@@ -2607,7 +2647,7 @@ export function activate(context: vscode.ExtensionContext) {
         }
     }
 
-    const sidebar = new SidebarProvider(context.extensionUri, sidebarState, () => ({ messages: chat, people: chatPeople }), {
+    const sidebar = new SidebarProvider(context.extensionUri, sidebarState, () => ({ messages: chat, people: chatPeople, unread: unreadCount() }), {
         createJam: (where) => createJam(where),
         joinJam: (code) => joinByCode(code),
         leaveJam: () => leaveJam(),
@@ -2615,6 +2655,12 @@ export function activate(context: vscode.ExtensionContext) {
         sendChat: (body) => {
             if (!session?.chat(body)) sidebar.chatRefused(body, "you're offline, so that didn't send");
         },
+        viewingChat: (open) => {
+            chatOpen = open;
+            readChat();
+        },
+        readChat: () => readChat(),
+        openCodeRef: (path, from, to) => openCodeRef(path, from, to),
         manageMembers: (userId) => manageMembers(userId),
         renameJam: () => renameJam(),
         deleteJam: () => deleteJam(),
@@ -2644,6 +2690,69 @@ export function activate(context: vscode.ExtensionContext) {
         serverReachable,
     }));
 
+    function readUpTo(): number | undefined {
+        return current ? context.globalState.get<Record<string, number>>(CHAT_READ_KEY, {})[current.jamId] : undefined;
+    }
+
+    function unreadCount(): number {
+        const read = readUpTo();
+        if (read === undefined) return 0;
+        return chat.filter((message) => !message.system && message.id > read && message.userId !== identity?.userId).length;
+    }
+
+    function markRead(id: number) {
+        if (!current) return;
+        const all = context.globalState.get<Record<string, number>>(CHAT_READ_KEY, {});
+        void context.globalState.update(CHAT_READ_KEY, { ...all, [current.jamId]: id });
+    }
+
+    function readChat() {
+        const newest = chat.at(-1)?.id ?? 0;
+        if (chatOpen && sidebar.visible && vscode.window.state.focused && newest > (readUpTo() ?? 0)) markRead(newest);
+        sidebar.showChat();
+        showBadge();
+    }
+
+    function showBadge() {
+        const count = unreadCount();
+        if (count === badgeCount) return;
+        badgeCount = count;
+        badge.badge = count ? { value: count, tooltip: `${count} unread message${count === 1 ? "" : "s"}` } : undefined;
+    }
+
+    async function openCodeRef(path: string, from: number, to: number) {
+        if (!folder) return;
+        const uri = isSafePath(path) && !isAlwaysLocal(path) ? vscode.Uri.joinPath(folder.uri, path) : null;
+        if (!uri || !await pathExists(uri)) {
+            showInfo(`jamboree: ${path} isn't in this jam anymore`);
+            return;
+        }
+        try {
+            const document = await vscode.workspace.openTextDocument(uri);
+            const selection = document.validateRange(new vscode.Range(Math.max(0, from - 1), 0, Math.max(0, to - 1), Number.MAX_SAFE_INTEGER));
+            await vscode.window.showTextDocument(document, { selection });
+        } catch {
+            showError(`jamboree: couldn't open ${path}`);
+        }
+    }
+
+    async function sendToChat() {
+        const editor = vscode.window.activeTextEditor;
+        if (!session) {
+            showInfo("jamboree: you're offline, so you can't chat right now");
+            return;
+        }
+        const path = editor ? session.pathOf(editor.document.uri) : null;
+        if (!editor || !path) {
+            showInfo("jamboree: that file isn't in this jam, so your friends couldn't open it");
+            return;
+        }
+        const { start, end } = editor.selection;
+        const first = start.line + 1;
+        const last = end.line > start.line && end.character === 0 ? end.line : end.line + 1;
+        await sidebar.addToMessage(`\`${path}:${first}${last > first ? `-${last}` : ""}\``);
+    }
+
     function whoIsIn(uri: vscode.Uri): vscode.FileDecoration | undefined {
         if (!folder) return;
         const here = members.filter((m) => files[m.id] && vscode.Uri.joinPath(folder.uri, files[m.id]).toString() === uri.toString());
@@ -2659,6 +2768,7 @@ export function activate(context: vscode.ExtensionContext) {
     function changed() {
         sidebar.update();
         statusBar.refresh();
+        showBadge();
         void vscode.commands.executeCommand("setContext", "jamboree.inJam", current !== null);
         void vscode.commands.executeCommand("setContext", "jamboree.isOwner", isOwner());
         void vscode.commands.executeCommand("setContext", "jamboree.locked", !!current?.locked);
@@ -2878,7 +2988,8 @@ export function activate(context: vscode.ExtensionContext) {
                 chat = (isHistory ? messages : [...chat, ...messages]).slice(-MAX_CHAT_MESSAGES);
                 chatPeople = { ...(isHistory ? {} : chatPeople), ...Object.fromEntries(people.map((person) => [person.id, person])) };
                 picturesFor(people.map((person) => person.picture));
-                sidebar.showChat();
+                if (isHistory && readUpTo() === undefined) markRead(chat.at(-1)?.id ?? 0);
+                readChat();
             },
             onChatRefused: (body, reason) => sidebar.chatRefused(body, reason),
         });
@@ -3464,6 +3575,8 @@ export function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(
         statusBar,
         filesChanged,
+        badge,
+        vscode.window.onDidChangeWindowState(readChat),
         vscode.window.registerFileDecorationProvider({ onDidChangeFileDecorations: filesChanged.event, provideFileDecoration: whoIsIn }),
         { dispose: () => clearInterval(pollJams) },
         vscode.window.registerWebviewViewProvider(SidebarProvider.viewId, sidebar),
@@ -3501,6 +3614,7 @@ export function activate(context: vscode.ExtensionContext) {
 
         vscode.commands.registerCommand("jamboree.leaveJam", leaveJam),
         vscode.commands.registerCommand("jamboree.followMember", followMember),
+        vscode.commands.registerCommand("jamboree.sendToChat", sendToChat),
         vscode.commands.registerCommand("jamboree.manageMembers", () => manageMembers()),
         vscode.commands.registerCommand("jamboree.renameJam", renameJam),
         vscode.commands.registerCommand("jamboree.deleteJam", deleteJam),

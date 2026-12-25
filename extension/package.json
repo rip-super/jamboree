@@ -116,6 +116,11 @@
                 "category": "Jamboree"
             },
             {
+                "command": "jamboree.sendToChat",
+                "title": "Send Selection to Chat",
+                "category": "Jamboree"
+            },
+            {
                 "command": "jamboree.manageMembers",
                 "title": "Manage Members",
                 "category": "Jamboree"
@@ -227,10 +232,23 @@
                     "id": "jamboree.sidebar",
                     "name": "Jamboree",
                     "icon": "media/jamboree.svg"
+                },
+                {
+                    "id": "jamboree.badge",
+                    "name": "Jamboree",
+                    "icon": "media/jamboree.svg",
+                    "when": "false"
                 }
             ]
         },
         "menus": {
+            "editor/context": [
+                {
+                    "command": "jamboree.sendToChat",
+                    "when": "jamboree.inJam && editorHasSelection",
+                    "group": "9_jamboree"
+                }
+            ],
             "commandPalette": [
                 {
                     "command": "jamboree.showMenu",
@@ -243,6 +261,10 @@
                 {
                     "command": "jamboree.followMember",
                     "when": "jamboree.inJam"
+                },
+                {
+                    "command": "jamboree.sendToChat",
+                    "when": "jamboree.inJam && editorIsOpen"
                 },
                 {
                     "command": "jamboree.manageMembers",

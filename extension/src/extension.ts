@@ -94,7 +94,7 @@ function hashBytes(bytes: Uint8Array): string {
 }
 
 type FileKind = "live" | "snapshot";
-interface TreeEntry { id: string; kind: FileKind };
+interface TreeEntry { id: string; kind: FileKind; from?: { id: string; hash: string } };
 interface BaselineEntry { id: string | null; hash: string; unconfirmed?: boolean };
 
 const FILE_ID = /^[0-9a-f]{16}$/;
@@ -718,15 +718,20 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     }
 
     let warnedJamFull = false;
+    function syncedHash(path: string, entry: TreeEntry): string | undefined {
+        const neverUploaded = liveBaseline[path]?.hash === "";
+        return lastSnapshotHash.get(entry.id) ?? (neverUploaded ? undefined : entry.from?.hash);
+    }
+
     async function putSnapshot(path: string, entry: TreeEntry, bytes: Uint8Array): Promise<boolean> {
         const hash = hashBytes(bytes);
-        const base = lastSnapshotHash.get(entry.id);
+        const base = syncedHash(path, entry);
         if (base === hash) return false;
         const body = await gzipAsync(bytes);
         const status = await transfer(async () => {
             const res = await fetch(`${serverUrl()}/jams/${jam.jamId}/files/${entry.id}/snapshot`, {
                 method: "PUT",
-                headers: { authorization: `Bearer ${token}`, "content-type": "application/octet-stream", "content-encoding": "gzip", "x-sha256": hash, ...(base && { "x-base-sha256": base }) },
+                headers: { authorization: `Bearer ${token}`, "content-type": "application/octet-stream", "content-encoding": "gzip", "x-sha256": hash, "x-base-sha256": base ?? "none" },
                 body,
                 signal: AbortSignal.timeout(120_000),
             });
@@ -784,8 +789,8 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             }
             local = await readLocal(path);
             if (!local || hashBytes(local) !== hash) {
-                const synced = lastSnapshotHash.get(id);
-                if (local && synced && (replacedBy || hashBytes(local) !== synced)) await saveLostCopy(path, local, replacedBy);
+                const entry = entryAt(path);
+                if (local && entry && (replacedBy || hashBytes(local) !== syncedHash(path, entry))) await saveLostCopy(path, local, replacedBy);
                 await writeBinaryToDisk(path, bytes);
             }
         }
@@ -1021,14 +1026,24 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     }
 
     function addToTree(files: [path: string, bytes: Uint8Array][]) {
-        const added = files.map(([path, bytes]) => ({ path, bytes, replaced: entryAt(path), entry: { id: newFileId(), kind: classify(path, bytes) } }));
+        const added = files.map(([path, bytes]) => {
+            const replaced = entryAt(path);
+            const entry: TreeEntry = { id: newFileId(), kind: classify(path, bytes) };
+            if (replaced) entry.from = { id: replaced.id, hash: liveBaseline[path]?.hash ?? "" };
+            return { path, bytes, replaced, entry };
+        });
         tree.transact(() => { for (const { path, entry } of added) paths.set(path, entry); }, "local");
         for (const { path, bytes, replaced, entry } of added) {
             if (replaced) forget(replaced.id);
+            if (replaced?.kind === "live" && entry.kind === "snapshot") announceNotLive(path);
             if (entry.kind === "live") getDoc(entry.id, decoder.decode(bytes), true);
             touchBaseline(path, { id: entry.id, hash: entry.kind === "live" ? hashBytes(bytes) : "", unconfirmed: true });
             if (entry.kind === "snapshot") uploadWhenSettled(entry.id);
         }
+    }
+
+    function announceNotLive(path: string) {
+        vscode.window.showInformationMessage(`jamboree: ${path} is too big to sync live now (or isn't text anymore), so it syncs whenever it's saved instead.`);
     }
 
     function removeFromTree(path: string) {
@@ -1097,6 +1112,11 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     }
 
     async function replaceLocal(path: string, old: TreeEntry, entry: TreeEntry) {
+        if (entry.kind === "snapshot") {
+            forget(old.id);
+            if (entry.from?.id === old.id && old.kind === "live") announceNotLive(path);
+            return;
+        }
         let mine: Uint8Array | null = null;
         const oldDoc = docs.get(old.id);
         if (oldDoc) mine = encoder.encode(oldDoc.getText("content").toString());
@@ -1419,7 +1439,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             if (openDocument(path) || syncing.has(entry.id) || entryAt(path)?.id !== entry.id) return;
             if (hashBytes(bytes) === writtenHash.get(path)) return;
             writtenHash.delete(path);
-            if (isBinaryContent(bytes) || !isUtf8(bytes, true)) {
+            if (bytes.length > SNAPSHOT_SIZE_LIMIT || isBinaryContent(bytes) || !isUtf8(bytes, true)) {
                 addToTree([[path, bytes]]);
                 return;
             }
@@ -1470,6 +1490,12 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                     return;
                 }
                 if (entry.kind === "snapshot") return;
+                const text = e.document.getText();
+                if (Buffer.byteLength(text) > SNAPSHOT_SIZE_LIMIT && !syncing.has(entry.id)) {
+                    addToTree([[path, encoder.encode(text)]]);
+                    void e.document.save();
+                    return;
+                }
                 if (takeLocalChange(entry.id, e)) scheduleSave(path);
             }),
         );

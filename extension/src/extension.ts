@@ -19,7 +19,6 @@ const EMOJIS = [
     "🌈", "❄️", "🎸", "🎧", "🎲", "🧩", "🔮", "🎨",
 ];
 
-// fixed until the window reloads, so one server's token never goes to another
 let activeServerUrl: string | undefined;
 function serverUrl(): string {
     const configuration = vscode.workspace.getConfiguration("jamboree").get<string>("serverUrl")?.trim();
@@ -34,6 +33,7 @@ const TOKEN_KEY = "jamboree.token";
 const BINDINGS_KEY = "jamboree.bindings";
 
 const SNAPSHOT_SIZE_LIMIT = 2 * 1024 * 1024;
+const SNAPSHOT_SETTLE_MS = 1500;
 const SHA256 = /^[0-9a-f]{64}$/;
 const gzipAsync = promisify(gzip);
 const HEARTBEAT_MS = 30_000;
@@ -43,7 +43,6 @@ const PROTOCOL_VERSION = 4;
 const IGNORE = ["node_modules", ".git", ".vscode", ".jamboree"];
 const EXCLUDE = `**/{${IGNORE.join(",")}}/**`;
 const ALWAYS_LOCAL = new Set(["node_modules", ".git", ".vscode", ".jamboree"]);
-// folder ("" is the root) -> rules from its .gitignore, null when it has none
 let gitignores = new Map<string, Ignore | null>();
 
 function isGitignored(path: string): boolean {
@@ -96,7 +95,6 @@ function hashBytes(bytes: Uint8Array): string {
 
 type FileKind = "live" | "snapshot";
 interface TreeEntry { id: string; kind: FileKind };
-// unconfirmed: added here, but the server hasn't answered since, so it may never have heard of it
 interface BaselineEntry { id: string | null; hash: string; unconfirmed?: boolean };
 
 const FILE_ID = /^[0-9a-f]{16}$/;
@@ -161,7 +159,6 @@ function missingFromServer(doc: Y.Doc, serverSv: Uint8Array, serverDs: DeleteRan
     return null;
 }
 
-// how much of the start and end two texts share
 function sharedEnds(current: string, text: string): { start: number; end: number } {
     const max = Math.min(current.length, text.length);
     let start = 0;
@@ -258,7 +255,6 @@ async function ensureIdentity(context: vscode.ExtensionContext): Promise<Identit
     const existingToken = await context.secrets.get(tokenKey());
     if (existingToken) {
         const res = await fetch(`${serverUrl()}/me`, { headers: { authorization: `Bearer ${existingToken}` } });
-        // only 401 means the account is gone, anything else is the server having a bad day
         if (!res.ok && res.status !== 401) throw new Error(`server said ${res.status}`);
         if (res.ok) {
             const user = await res.json() as { id: string; name: string; color: string; avatar: string | null; picture: string | null; github: string | null };
@@ -553,7 +549,6 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         return setBaseline(context, jam.jamId, liveBaseline);
     }
 
-    // a pong means the server handled everything sent before its ping
     let awaitingPong: string[] = [];
     function confirmBaseline() {
         for (const path of awaitingPong) {
@@ -685,30 +680,53 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         }
     }
 
-    // one upload at a time per file, so an older version can't land after a newer one
     const uploads = new Map<string, Promise<void>>();
-    const announcedWhileUploading = new Map<string, string>();
+    const settling = new Map<string, NodeJS.Timeout>();
+    const announcedWhileBusy = new Map<string, { hash: string; replacedBy?: string }>();
     function uploadSnapshot(path: string, entry: TreeEntry, bytes: Uint8Array): Promise<void> {
-        const upload = (uploads.get(entry.id) ?? Promise.resolve()).then(() => putSnapshot(path, entry, bytes)).then(() => {
+        const missed = announcedWhileBusy.get(entry.id);
+        announcedWhileBusy.delete(entry.id);
+        const upload = (uploads.get(entry.id) ?? Promise.resolve()).then(() => putSnapshot(path, entry, bytes)).then((sent) => {
+            if (!sent && missed && !announcedWhileBusy.has(entry.id)) announcedWhileBusy.set(entry.id, missed);
             if (uploads.get(entry.id) !== upload) return;
             uploads.delete(entry.id);
-            const announced = announcedWhileUploading.get(entry.id);
-            announcedWhileUploading.delete(entry.id);
-            if (announced && !stopped) void receiveSnapshot(entry.id, announced);
+            receiveAnnounced(entry.id);
         });
         uploads.set(entry.id, upload);
         return upload;
     }
 
+    function uploadWhenSettled(id: string) {
+        clearTimeout(settling.get(id));
+        const timer = setTimeout(async () => {
+            const path = pathOfId.get(id);
+            const entry = path ? entryAt(path) : undefined;
+            const bytes = path ? await readLocal(path) : null;
+            if (stopped || settling.get(id) !== timer) return;
+            settling.delete(id);
+            if (path && entry && bytes) void uploadSnapshot(path, entry, bytes);
+            else receiveAnnounced(id);
+        }, SNAPSHOT_SETTLE_MS);
+        settling.set(id, timer);
+    }
+
+    function receiveAnnounced(id: string) {
+        const announced = announcedWhileBusy.get(id);
+        if (!announced || stopped || uploads.has(id) || settling.has(id)) return;
+        announcedWhileBusy.delete(id);
+        void receiveSnapshot(id, announced.hash, announced.replacedBy);
+    }
+
     let warnedJamFull = false;
-    async function putSnapshot(path: string, entry: TreeEntry, bytes: Uint8Array) {
+    async function putSnapshot(path: string, entry: TreeEntry, bytes: Uint8Array): Promise<boolean> {
         const hash = hashBytes(bytes);
-        if (lastSnapshotHash.get(entry.id) === hash) return;
+        const base = lastSnapshotHash.get(entry.id);
+        if (base === hash) return false;
         const body = await gzipAsync(bytes);
         const status = await transfer(async () => {
             const res = await fetch(`${serverUrl()}/jams/${jam.jamId}/files/${entry.id}/snapshot`, {
                 method: "PUT",
-                headers: { authorization: `Bearer ${token}`, "content-type": "application/octet-stream", "content-encoding": "gzip", "x-sha256": hash },
+                headers: { authorization: `Bearer ${token}`, "content-type": "application/octet-stream", "content-encoding": "gzip", "x-sha256": hash, ...(base && { "x-base-sha256": base }) },
                 body,
                 signal: AbortSignal.timeout(120_000),
             });
@@ -719,17 +737,18 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 warnedJamFull = true;
                 vscode.window.showWarningMessage(`jamboree: couldn't upload ${path} because this jam is out of space. Code still syncs, but new images, lockfiles and other big files won't reach your friends until some are deleted from the jam.`);
             }
-            return;
+            return false;
         }
         if (status === null || status === 413) {
             if (!stopped && pathOfId.has(entry.id)) {
                 vscode.window.showWarningMessage(`jamboree: couldn't upload ${path}${status === 413 ? " because it's too big" : ""}. Your friends don't have this version.`);
             }
-            return;
+            return false;
         }
         warnedJamFull = false;
         lastSnapshotHash.set(entry.id, hash);
         if (entryAt(path)?.id === entry.id) touchBaseline(path, { id: entry.id, hash });
+        return true;
     }
 
     function downloadSnapshot(hash: string): Promise<Uint8Array | null> {
@@ -746,9 +765,9 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         });
     }
 
-    async function receiveSnapshot(id: string, hash: string) {
-        if (uploads.has(id)) {
-            announcedWhileUploading.set(id, hash);
+    async function receiveSnapshot(id: string, hash: string, replacedBy?: string) {
+        if (uploads.has(id) || settling.has(id)) {
+            announcedWhileBusy.set(id, { hash, replacedBy });
             return;
         }
         if (lastSnapshotHash.get(id) === hash) return;
@@ -759,8 +778,14 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         if (!local || hashBytes(local) !== hash) {
             const bytes = await downloadSnapshot(hash);
             if (!bytes || pathOfId.get(id) !== path) return;
+            if (uploads.has(id) || settling.has(id)) {
+                if (!announcedWhileBusy.has(id)) announcedWhileBusy.set(id, { hash, replacedBy });
+                return;
+            }
             local = await readLocal(path);
             if (!local || hashBytes(local) !== hash) {
+                const synced = lastSnapshotHash.get(id);
+                if (local && synced && (replacedBy || hashBytes(local) !== synced)) await saveLostCopy(path, local, replacedBy);
                 await writeBinaryToDisk(path, bytes);
             }
         }
@@ -861,15 +886,12 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         return vscode.workspace.textDocuments.find((d) => !d.isClosed && relPath(d.uri) === path);
     }
 
-    // applying our own edits from another doc makes yjs pick a new client id, which the server would refuse
     function mergeInto(doc: Y.Doc, update: Uint8Array, origin?: unknown) {
         const id = doc.clientID;
         Y.applyUpdate(doc, update, origin);
         doc.clientID = id;
     }
 
-    // while a friend's edit is on its way into an open editor, the mirror is what that editor still shows.
-    // typing goes into the mirror first so its offsets line up, then merges into the real doc
     function applyRemote(id: string, update: Uint8Array) {
         const { ydoc } = getDoc(id, undefined, true);
         const path = pathOfId.get(id);
@@ -936,7 +958,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 const document = openDocument(path);
                 if (!document) {
                     await writeToDisk(path, text);
-                    if (openDocument(path)) await sleep(200); // opened meanwhile, give vscode time to reload it
+                    if (openDocument(path)) await sleep(200);
                     else if (docs.get(id)?.getText("content").toString() === text) return;
                     continue;
                 }
@@ -1004,9 +1026,8 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         for (const { path, bytes, replaced, entry } of added) {
             if (replaced) forget(replaced.id);
             if (entry.kind === "live") getDoc(entry.id, decoder.decode(bytes), true);
-            // an empty hash means this content still has to be uploaded
             touchBaseline(path, { id: entry.id, hash: entry.kind === "live" ? hashBytes(bytes) : "", unconfirmed: true });
-            if (entry.kind === "snapshot") void uploadSnapshot(path, entry, bytes);
+            if (entry.kind === "snapshot") uploadWhenSettled(entry.id);
         }
     }
 
@@ -1061,11 +1082,11 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         renaming.delete(path);
     }
 
-    async function saveLostCopy(path: string, bytes: Uint8Array) {
+    async function saveLostCopy(path: string, bytes: Uint8Array, winner = "someone else") {
         const stamp = new Date().toISOString().replace(/[:.]/g, "-");
         await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(folder.uri, CONFLICTS_DIR, stamp, path), bytes);
         vscode.window.showWarningMessage(
-            `jamboree: someone else made ${path} at the same time, and their version won. Yours is saved under ${CONFLICTS_DIR}/${stamp}/.`,
+            `jamboree: ${winner} changed ${path} at the same time, and their version won. Yours is saved under ${CONFLICTS_DIR}/${stamp}/.`,
         );
     }
 
@@ -1193,7 +1214,6 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         const localPaths = new Set(localUris.map(relPath).filter((path): path is string => path !== null));
         const localBytes = new Map<string, Uint8Array>();
         const readErrors = new Set<string>();
-        // findFiles skips anything in files.exclude, so files we already sync are looked up directly
         for (const path of new Set([...localPaths, ...Object.keys(liveBaseline), ...remotes.keys()])) {
             await loadGitignoresAbove(path);
             const uri = jamUri(path);
@@ -1206,7 +1226,6 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         }
         if (stopped) return;
 
-        // an empty folder is a fresh or lost copy, not someone deleting the whole jam
         if (localBytes.size === 0) for (const path of Object.keys(liveBaseline)) delete liveBaseline[path];
         const transfers: Promise<void>[] = [];
 
@@ -1288,7 +1307,6 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             const baselineHash = liveBaseline[path]?.hash;
             const local = localBytes.get(path);
             if (pending.has(path)) {
-                // our own upload never made it last time
                 if (local && baselineHash === "") transfers.push(uploadSnapshot(path, entryAt(path)!, local));
                 continue;
             }
@@ -1386,6 +1404,11 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 return;
             }
 
+            if (entry.kind === "snapshot") {
+                uploadWhenSettled(entry.id);
+                return;
+            }
+
             let bytes: Uint8Array;
             try {
                 bytes = await vscode.workspace.fs.readFile(uri);
@@ -1393,12 +1416,6 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 return;
             }
 
-            if (entry.kind === "snapshot") {
-                void uploadSnapshot(path, entry, bytes);
-                return;
-            }
-
-            // open files report their own changes, and our own writes aren't news
             if (openDocument(path) || syncing.has(entry.id) || entryAt(path)?.id !== entry.id) return;
             if (hashBytes(bytes) === writtenHash.get(path)) return;
             writtenHash.delete(path);
@@ -1457,7 +1474,6 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             }),
         );
 
-        // anything typed while we were still joining
         for (const doc of vscode.workspace.textDocuments) {
             const path = relPath(doc.uri);
             const entry = path && doc.isDirty && !isIgnored(path) ? entryAt(path) : undefined;
@@ -1558,7 +1574,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         }
 
         if (msg.type === "snapshot") {
-            void receiveSnapshot(msg.id, msg.hash);
+            void receiveSnapshot(msg.id, msg.hash, typeof msg.replacedBy === "string" ? msg.replacedBy : undefined);
         }
     });
 
@@ -1592,6 +1608,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         clearInterval(heartbeat);
         for (const timer of saveTimers.values()) clearTimeout(timer);
         for (const timer of renaming.values()) clearTimeout(timer);
+        for (const timer of settling.values()) clearTimeout(timer);
         for (const id of [...cacheTimers.keys()]) writeCache(id);
         for (const d of disposables) d.dispose();
         disposables.length = 0;
@@ -2019,7 +2036,6 @@ export function activate(context: vscode.ExtensionContext) {
 
     async function setBinding(folderPath: string, binding: JamBinding | null) {
         const all = { ...getBindings() };
-        // what we last synced only says something about the folder it was synced in
         if (binding && all[pathKey(folderPath)]?.jamId !== binding.jamId) await setBaseline(context, binding.jamId, {});
         if (binding) all[pathKey(folderPath)] = binding;
         else delete all[pathKey(folderPath)];
@@ -2274,7 +2290,6 @@ export function activate(context: vscode.ExtensionContext) {
     }
 
     async function joinByCode(rawCode: string, switching = false): Promise<{ ok: boolean; error: string | null }> {
-        // takes a code with or without its dash, or a whole invite link
         const parts = /([a-z0-9]{4})-?([a-z0-9]{4})[/?#]*$/.exec(rawCode.trim().toLowerCase());
         const code = parts ? `${parts[1]}-${parts[2]}` : rawCode.trim();
         if (current && !switching) return { ok: false, error: `You're already in "${current.name}". Leave it first.` };
@@ -2606,7 +2621,6 @@ export function activate(context: vscode.ExtensionContext) {
                 .then((pick) => { if (pick) vscode.commands.executeCommand("workbench.action.reloadWindow"); });
         }),
 
-        // another window signed in, out, or made the guest first
         context.secrets.onDidChange(async (e) => {
             if (e.key === tokenKey() && await context.secrets.get(tokenKey()) !== identity?.token) identityPromise = null;
         }),

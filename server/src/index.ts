@@ -521,6 +521,12 @@ const upsertPointer = db.prepare(
 );
 const getPointer = db.prepare("SELECT hash FROM snapshots WHERE jam_id = ? AND file_id = ?");
 const deletePointer = db.prepare("DELETE FROM snapshots WHERE jam_id = ? AND file_id = ?");
+const lastSnapshotLog = db.prepare("SELECT user_id FROM edit_log WHERE jam_id = ? AND doc_id = ? AND kind = 'snapshot' ORDER BY seq DESC LIMIT 1");
+
+function lastUploader(jamId: string, fileId: string): string | null {
+    flushLog();
+    return (lastSnapshotLog.get(jamId, fileId) as { user_id: string | null } | undefined)?.user_id ?? null;
+}
 
 function hashOf(data: Buffer): string {
     return createHash("sha256").update(data).digest("hex");
@@ -632,7 +638,6 @@ function purgeFile(jamId: string, room: JamRoom, fileId: string) {
     deletePointer.run(jamId, fileId);
 }
 
-// a rename can arrive after someone else's delete already purged the file, so its text comes back from the log
 function reviveLive(jamId: string, room: JamRoom, fileId: string) {
     flushLog();
     const rows = updatesBetween.all(jamId, fileId, 0, Number.MAX_SAFE_INTEGER) as { seq: number; payload: Buffer }[];
@@ -1134,14 +1139,22 @@ app.put("/jams/:id/files/:fileId/snapshot", async (c) => {
         const file = room.files.get(fileId);
         if (file?.kind !== "snapshot") return c.json({ error: "that file isn't a snapshot in this jam" }, 404);
 
+        const base = c.req.header("x-base-sha256");
+        const current = room.snapshots.get(fileId)?.hash;
+        const unseen = !!base && !!current && current !== base && current !== hash;
+        const replacedUser = unseen ? lastUploader(jamId, fileId) : null;
+
         storeSnapshot(jamId, fileId, hash, gzipped, content.length);
         const info = { hash, size: content.length };
         room.snapshots.set(fileId, info);
         logEvent(jamId, fileId, user.id, "snapshot", null, { meta: { hash, size: info.size }, source: "tool", path: file.path });
         console.log(`[${jamId}] snapshot ${file.path}, ${info.size} bytes (${gzipped.length} gzipped)`);
 
-        const msg = JSON.stringify({ type: "snapshot", id: fileId, ...info });
-        for (const p of room.peers) p.send(msg);
+        for (const p of room.peers) {
+            const peerId = connectionUser.get(p)?.id;
+            const replacedBy = peerId !== user.id && peerId === replacedUser ? user.name : undefined;
+            p.send(JSON.stringify({ type: "snapshot", id: fileId, ...info, replacedBy }));
+        }
         return c.json(info);
     } catch (err) {
         if (err instanceof JamFullError) return c.json({ error: "this jam is out of space" }, 507);
@@ -1357,7 +1370,6 @@ app.get("/ws", upgradeWebSocket(() => ({
 })));
 
 const server = serve({ fetch: app.fetch, port: 6006 });
-// node-ws throws on a url like "//", which would take the whole server down
 server.prependListener("upgrade", (req) => { if (!URL.canParse(req.url ?? "", "http://localhost")) req.url = "/"; });
 injectWebSocket(server);
 console.log("Serving on http://localhost:6006");

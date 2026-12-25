@@ -44,6 +44,11 @@
                 "category": "Jamboree"
             },
             {
+                "command": "jamboree.renameJam",
+                "title": "Rename Jam",
+                "category": "Jamboree"
+            },
+            {
                 "command": "jamboree.lockJam",
                 "title": "Lock Jam",
                 "category": "Jamboree"
@@ -155,6 +160,10 @@
                 },
                 {
                     "command": "jamboree.manageMembers",
+                    "when": "jamboree.inJam && jamboree.isOwner"
+                },
+                {
+                    "command": "jamboree.renameJam",
                     "when": "jamboree.inJam && jamboree.isOwner"
                 },
                 {

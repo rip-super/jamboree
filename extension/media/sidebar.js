@@ -243,6 +243,7 @@
         <section class="section jam">
             <div class="jam-head">
                 <h2 class="jam-name">${esc(jam.name)}</h2>
+                ${isOwner ? `<button class="btn-link small jam-rename" data-action="renameJam">Rename</button>` : ""}
                 ${online.length ? `<div class="stack" aria-label="${online.length} online">${stack}${extra}</div>` : ""}
             </div>
             <p class="status small">${status}</p>

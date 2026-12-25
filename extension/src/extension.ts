@@ -1966,6 +1966,7 @@ interface SidebarActions {
     joinJam(code: string): Promise<{ ok: boolean; error: string | null }>;
     leaveJam(): Promise<void>;
     manageMembers(userId?: string): Promise<void>;
+    renameJam(): Promise<void>;
     toggleLock(): Promise<void>;
     chooseDefaultRole(): Promise<void>;
     newInviteCode(): Promise<void>;
@@ -1987,6 +1988,7 @@ type Incoming =
     | { type: "joinJam"; code: string }
     | { type: "leaveJam" }
     | { type: "manageMembers"; userId?: string }
+    | { type: "renameJam" }
     | { type: "toggleLock" }
     | { type: "chooseDefaultRole" }
     | { type: "newInviteCode" }
@@ -2060,6 +2062,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
             }
             case "leaveJam": return this.actions.leaveJam();
             case "manageMembers": return this.actions.manageMembers(msg.userId);
+            case "renameJam": return this.actions.renameJam();
             case "toggleLock": return this.actions.toggleLock();
             case "chooseDefaultRole": return this.actions.chooseDefaultRole();
             case "newInviteCode": return this.actions.newInviteCode();
@@ -2191,6 +2194,7 @@ export function activate(context: vscode.ExtensionContext) {
         joinJam: (code) => joinByCode(code),
         leaveJam: () => leaveJam(),
         manageMembers: (userId) => manageMembers(userId),
+        renameJam: () => renameJam(),
         toggleLock: () => toggleLock(),
         chooseDefaultRole: () => chooseDefaultRole(),
         newInviteCode: () => newInviteCode(),
@@ -2381,7 +2385,7 @@ export function activate(context: vscode.ExtensionContext) {
                 session = null;
                 vscode.window.showInformationMessage(role === "viewer"
                     ? `jamboree: you're a viewer in "${binding.name}" now, so files here are read-only.`
-                    : `jamboree: you can edit files in "${binding.name}" now. Your own files in this folder get shared too.`);
+                    : `jamboree: you ${role === "owner" ? "own" : "can edit files in"} "${binding.name}" now. Your own files in this folder get shared too.`);
                 void begin(f, binding, true);
             },
             onConnection: (state) => {
@@ -2408,8 +2412,10 @@ export function activate(context: vscode.ExtensionContext) {
                     Object.assign(binding, jam);
                     void setBinding(f.uri.fsPath, binding);
                 }
+                const oldRole = myRole();
                 online = users;
                 members = everyone;
+                if (oldRole && oldRole !== "owner" && isOwner()) vscode.window.showInformationMessage(`jamboree: you own "${binding.name}" now`);
                 changed();
             }
         });
@@ -2596,7 +2602,7 @@ export function activate(context: vscode.ExtensionContext) {
         const pick = isOwner()
             ? await vscode.window.showWarningMessage(
                 `You own "${jam.name}", so you can't leave it. Disconnect this folder instead?`,
-                { modal: true, detail: "Your files stay here, they just stop syncing. You can open the jam again from Your jams." },
+                { modal: true, detail: "Your files stay here, they just stop syncing. You can open the jam again from Your jams. To leave for good, make someone else the owner first." },
                 "Just Disconnect",
             )
             : await vscode.window.showWarningMessage(
@@ -2666,10 +2672,12 @@ export function activate(context: vscode.ExtensionContext) {
             otherRole === "viewer"
                 ? { label: "$(eye) Make viewer", detail: "They can see everything, but not change files.", does: "role" }
                 : { label: "$(edit) Make editor", detail: "They can change files.", does: "role" },
+            { label: "$(key) Make owner", detail: "Gives them the jam. You become an editor.", does: "transfer" },
             { label: "$(sign-out) Kick", detail: "Removes them. They can come back with an invite code.", does: "kick" },
             { label: "$(circle-slash) Ban", detail: "Removes them, and invite codes won't work for them anymore.", does: "ban" },
         ], { title: name }))?.does;
         if (!action) return;
+        if (action === "transfer") return transferJam(id, name);
         if (action === "role") {
             if (await ownerRequest("PATCH", `/members/${id}`, { role: otherRole })) {
                 vscode.window.showInformationMessage(`jamboree: ${name} is ${otherRole === "editor" ? "an editor" : "a viewer"} now`);
@@ -2682,6 +2690,23 @@ export function activate(context: vscode.ExtensionContext) {
             ? `jamboree: banned ${name}. They could still come back as a new guest, so you might want a new invite code too.`
             : `jamboree: kicked ${name}. The old invite code still works for them unless you make a new one.`, "New Invite Code");
         if (pick) await newInviteCode();
+    }
+
+    async function transferJam(userId: string, name: string) {
+        const ok = await vscode.window.showWarningMessage(
+            `Make ${name} the owner of "${current?.name}"?`,
+            { modal: true, detail: "You become an editor, and only they can give it back." },
+            "Make Owner",
+        );
+        if (ok === "Make Owner" && await ownerRequest("POST", "/owner", { userId })) {
+            vscode.window.showInformationMessage(`jamboree: ${name} owns the jam now, and you're an editor`);
+        }
+    }
+
+    async function renameJam() {
+        const name = (await vscode.window.showInputBox({ prompt: "Rename the jam for everyone", value: current?.name }))?.trim();
+        if (!name || name === current?.name) return;
+        if (await ownerRequest("PATCH", "", { name })) vscode.window.showInformationMessage(`jamboree: renamed the jam to "${name}"`);
     }
 
     async function manageBans() {
@@ -2974,6 +2999,7 @@ export function activate(context: vscode.ExtensionContext) {
 
         vscode.commands.registerCommand("jamboree.leaveJam", leaveJam),
         vscode.commands.registerCommand("jamboree.manageMembers", () => manageMembers()),
+        vscode.commands.registerCommand("jamboree.renameJam", renameJam),
         vscode.commands.registerCommand("jamboree.lockJam", toggleLock),
         vscode.commands.registerCommand("jamboree.unlockJam", toggleLock),
         vscode.commands.registerCommand("jamboree.newInviteCode", newInviteCode),

@@ -481,7 +481,15 @@ interface Jam { id: string; name: string; invite_code: string; locked: number; d
 const insertJam = db.prepare("INSERT INTO jams (id, name, owner_id, invite_code, created_at) VALUES (?, ?, ?, ?, ?)");
 const getJamById = db.prepare("SELECT id, name, invite_code, locked, default_role FROM jams WHERE id = ?");
 const getJamByCode = db.prepare("SELECT id, name, invite_code, locked, default_role FROM jams WHERE invite_code = ?");
-const updateJam = db.prepare("UPDATE jams SET locked = ?, default_role = ? WHERE id = ?");
+const updateJam = db.prepare("UPDATE jams SET name = ?, locked = ?, default_role = ? WHERE id = ?");
+const setOwner = db.prepare("UPDATE jams SET owner_id = ? WHERE id = ?");
+const demoteOwner = db.prepare("UPDATE members SET role = 'editor' WHERE jam_id = ? AND role = 'owner'");
+
+const transferJam = db.transaction((jamId: string, userId: string) => {
+    demoteOwner.run(jamId);
+    setRole.run("owner", jamId, userId);
+    setOwner.run(userId, jamId);
+});
 const setInviteCode = db.prepare("UPDATE jams SET invite_code = ? WHERE id = ?");
 const insertMember = db.prepare("INSERT OR IGNORE INTO members (jam_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)");
 const listMyJams = db.prepare(`
@@ -1255,12 +1263,33 @@ app.patch("/jams/:id", ownerOnly, async (c) => {
     const jamId = c.req.param("id");
     const body = await c.req.json().catch(() => null) ?? {};
     const jam = getJamById.get(jamId) as Jam;
-    const { locked = !!jam.locked, defaultRole = jam.default_role } = body;
+    const { name = jam.name, locked = !!jam.locked, defaultRole = jam.default_role } = body;
+    if (typeof name !== "string" || !name.trim() || name.trim().length > 100) return c.json({ error: "name must be 1-100 characters" }, 400);
     if (typeof locked !== "boolean") return c.json({ error: "locked must be true or false" }, 400);
     if (!GIVEN_ROLES.has(defaultRole)) return c.json({ error: "defaultRole must be editor or viewer" }, 400);
 
-    updateJam.run(Number(locked), defaultRole, jamId);
+    updateJam.run(name.trim(), Number(locked), defaultRole, jamId);
     broadcastPresence(jamId);
+    return c.json({ ok: true });
+});
+
+app.post("/jams/:id/owner", ownerOnly, async (c) => {
+    const jamId = c.req.param("id");
+    const body = await c.req.json().catch(() => null) ?? {};
+    const userId = typeof body.userId === "string" ? body.userId : "";
+    const member = membershipOf.get(jamId, userId) as { role: string } | undefined;
+    if (!member) return c.json({ error: "they're not in this jam" }, 404);
+    if (member.role === "owner") return c.json({ error: "they already own this jam" }, 400);
+
+    const user = getUserById.get(userId) as User;
+    const limit = user.github ? MAX_OWNED_JAMS : MAX_GUEST_JAMS;
+    if ((ownedJamCount.get(userId) as { n: number }).n >= limit) {
+        return c.json({ error: `they already own ${limit} jams, so they can't take another` }, 403);
+    }
+
+    transferJam(jamId, userId);
+    if (member.role === "viewer") disconnectMember(jamId, userId, "owner");
+    else broadcastPresence(jamId);
     return c.json({ ok: true });
 });
 

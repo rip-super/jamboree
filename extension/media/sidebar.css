@@ -180,6 +180,11 @@ code,
     white-space: nowrap;
 }
 
+.jam-rename {
+    flex: none;
+    margin-right: auto;
+}
+
 .stack {
     display: flex;
     flex: none;

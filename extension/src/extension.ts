@@ -453,6 +453,10 @@ function sleep(ms: number): Promise<void> {
     return new Promise((done) => setTimeout(done, ms));
 }
 
+interface SyncSession extends vscode.Disposable {
+    undo(editor: vscode.TextEditor, redo: boolean): Promise<boolean>;
+}
+
 interface SyncHooks {
     quiet: boolean;
     onUnauthorized(): void;
@@ -466,7 +470,7 @@ interface SyncHooks {
 
 // #region: startSync
 
-function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vscode.ExtensionContext, token: string, hooks: SyncHooks): vscode.Disposable {
+function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vscode.ExtensionContext, token: string, hooks: SyncHooks): SyncSession {
     const tree = new Y.Doc();
     const paths = tree.getMap<TreeEntry>("paths");
     let pathOfId = new Map<string, string>();
@@ -474,6 +478,8 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     const syncing = new Set<string>();
     const landing = new Map<string, { text: string; state: Uint8Array }>();
     const mirrors = new Map<string, Y.Doc>();
+    const undoManagers = new Map<string, Y.UndoManager>();
+    const lastEdits = new Map<string, { at: number; offset: number; deleting: boolean; space: boolean }>();
     const writtenHash = new Map<string, string>();
     const applyingDisk = new Set<string>();
     const lastSnapshotHash = new Map<string, string>();
@@ -882,6 +888,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
 
     function forget(id: string) {
         dropFromCache(id);
+        dropUndo(id);
         docs.get(id)?.destroy();
         docs.delete(id);
         lastSnapshotHash.delete(id);
@@ -897,15 +904,71 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         doc.clientID = id;
     }
 
+    function keepMirror(id: string, ydoc: Y.Doc) {
+        const path = pathOfId.get(id);
+        if (!path || mirrors.has(id) || !openDocument(path)) return;
+        const mirror = new Y.Doc();
+        mirror.clientID = ydoc.clientID;
+        mergeInto(mirror, Y.encodeStateAsUpdate(ydoc));
+        mirrors.set(id, mirror);
+    }
+
+    function trackUndo(id: string, ytext: Y.Text, e: vscode.TextDocumentChangeEvent) {
+        let manager = undoManagers.get(id);
+        if (!manager) {
+            manager = new Y.UndoManager(ytext, { trackedOrigins: new Set(["typed", "paste", "tool"]), captureTimeout: Infinity });
+            undoManagers.set(id, manager);
+        }
+        const change = e.contentChanges[0];
+        if (!change) {
+            manager.stopCapturing();
+            return;
+        }
+        const now = Date.now();
+        const last = lastEdits.get(id);
+        const deleting = change.text === "";
+        const space = /^\s/.test(change.text);
+        const oneCharacter = e.contentChanges.length === 1 && change.text.length + change.rangeLength === 1;
+        const touching = change.rangeOffset === last?.offset || (deleting && change.rangeOffset + change.rangeLength === last?.offset);
+        const sameWord = oneCharacter && touching && deleting === last?.deleting && (!space || last.space);
+        const sameAction = !!last && now - last.at < 30;
+        if (!sameWord && !sameAction) manager.stopCapturing();
+        lastEdits.set(id, { at: now, offset: change.rangeOffset + change.text.length, deleting, space });
+    }
+
+    function dropUndo(id: string) {
+        undoManagers.get(id)?.destroy();
+        undoManagers.delete(id);
+        lastEdits.delete(id);
+    }
+
+    async function undo(editor: vscode.TextEditor, redo: boolean): Promise<boolean> {
+        const path = relPath(editor.document.uri);
+        const entry = path ? entryAt(path) : undefined;
+        if (stopped || !reconciled || entry?.kind !== "live") return false;
+        const manager = undoManagers.get(entry.id);
+        if (!manager || !(redo ? manager.canRedo() : manager.canUndo())) return true;
+
+        const { ydoc, ytext } = getDoc(entry.id);
+        const before = ytext.toString();
+        keepMirror(entry.id, ydoc);
+        if (redo) manager.redo();
+        else manager.undo();
+        manager.stopCapturing();
+        lastEdits.delete(entry.id);
+        const after = ytext.toString();
+        await syncToEditor(entry.id);
+        if (before === after) return true;
+
+        const position = editor.document.positionAt(after.length - sharedEnds(before, after).end);
+        editor.selection = new vscode.Selection(position, position);
+        editor.revealRange(editor.selection, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+        return true;
+    }
+
     function applyRemote(id: string, update: Uint8Array) {
         const { ydoc } = getDoc(id, undefined, true);
-        const path = pathOfId.get(id);
-        if (path && !mirrors.has(id) && openDocument(path)) {
-            const mirror = new Y.Doc();
-            mirror.clientID = ydoc.clientID;
-            mergeInto(mirror, Y.encodeStateAsUpdate(ydoc));
-            mirrors.set(id, mirror);
-        }
+        keepMirror(id, ydoc);
         Y.applyUpdate(ydoc, update, "remote");
         if (mirrors.has(id)) void syncToEditor(id);
     }
@@ -921,9 +984,11 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         }
         if (!mirror) {
             if (ytext.toString() === text) return false;
+            trackUndo(id, ytext, e);
             ydoc.transact(() => takeChanges(ytext, e.contentChanges, text), editSource(e));
             return true;
         }
+        trackUndo(id, ytext, e);
         mirror.transact(() => takeChanges(mirror.getText("content"), e.contentChanges, text));
         mergeInto(ydoc, Y.encodeStateAsUpdate(mirror, Y.encodeStateVector(ydoc)), editSource(e));
         return true;
@@ -1498,6 +1563,11 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 }
                 if (takeLocalChange(entry.id, e)) scheduleSave(path);
             }),
+            vscode.workspace.onDidCloseTextDocument((doc) => {
+                const path = relPath(doc.uri);
+                const entry = path ? entryAt(path) : undefined;
+                if (entry) dropUndo(entry.id);
+            }),
         );
 
         for (const doc of vscode.workspace.textDocuments) {
@@ -1642,6 +1712,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     }
 
     return {
+        undo,
         dispose() {
             shutdown();
             ws.close();
@@ -1928,7 +1999,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
 
 export function activate(context: vscode.ExtensionContext) {
     const folder = vscode.workspace.workspaceFolders?.[0];
-    let session: vscode.Disposable | null = null;
+    let session: SyncSession | null = null;
     let current: JamBinding | null = null;
 
     let identity: Identity | null = null;
@@ -2576,6 +2647,12 @@ export function activate(context: vscode.ExtensionContext) {
         await pick?.run();
     }
 
+    async function undoOrRedo(redo: boolean) {
+        const editor = vscode.window.activeTextEditor;
+        if (editor && await session?.undo(editor, redo)) return;
+        await vscode.commands.executeCommand(redo ? "redo" : "undo");
+    }
+
     const pollJams = setInterval(() => {
         if (sidebar.visible && !current) void refreshJams();
     }, 30_000);
@@ -2640,6 +2717,8 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.commands.registerCommand("jamboree.reconnect", () => reconnect()),
         vscode.commands.registerCommand("jamboree.signInWithGitHub", signInWithGitHub),
         vscode.commands.registerCommand("jamboree.signOut", signOut),
+        vscode.commands.registerCommand("jamboree.undo", () => undoOrRedo(false)),
+        vscode.commands.registerCommand("jamboree.redo", () => undoOrRedo(true)),
 
         vscode.workspace.onDidChangeConfiguration((e) => {
             if (!e.affectsConfiguration("jamboree.serverUrl")) return;

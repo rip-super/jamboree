@@ -79,6 +79,26 @@
                 "category": "Jamboree"
             }
         ],
+        "keybindings": [
+            {
+                "command": "jamboree.undo",
+                "key": "ctrl+z",
+                "mac": "cmd+z",
+                "when": "jamboree.inJam && editorTextFocus && !editorReadonly"
+            },
+            {
+                "command": "jamboree.redo",
+                "key": "ctrl+y",
+                "mac": "cmd+shift+z",
+                "when": "jamboree.inJam && editorTextFocus && !editorReadonly"
+            },
+            {
+                "command": "jamboree.redo",
+                "key": "ctrl+shift+z",
+                "mac": "cmd+shift+z",
+                "when": "jamboree.inJam && editorTextFocus && !editorReadonly"
+            }
+        ],
         "viewsContainers": {
             "activitybar": [
                 {

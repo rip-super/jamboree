@@ -8,12 +8,33 @@ import * as Y from "yjs";
 import Database from "better-sqlite3";
 import { createHash, randomBytes, randomInt } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { statfsSync } from "node:fs";
+import { existsSync, renameSync, rmSync, statfsSync } from "node:fs";
 
 const app = new Hono();
 const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
 const db = new Database("jamboree.db");
 db.pragma("journal_mode = WAL");
+
+const DB_VERSION = 2;
+backUpBeforeUpgrade();
+
+function backUpBeforeUpgrade() {
+    const version = db.pragma("user_version", { simple: true }) as number;
+    const hasData = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users'").get();
+    const backup = `jamboree.db.backup-v${version}`;
+    if (!hasData || version >= DB_VERSION || existsSync(backup)) return;
+
+    const unfinished = `${backup}.tmp`;
+    try {
+        rmSync(unfinished, { force: true });
+        db.prepare("VACUUM INTO ?").run(unfinished);
+        renameSync(unfinished, backup);
+        console.log(`upgrading the database, the old one is saved as ${backup}`);
+    } catch (err) {
+        rmSync(unfinished, { force: true });
+        console.error("couldn't back up the database before upgrading it:", err);
+    }
+}
 
 db.exec(`
     CREATE TABLE IF NOT EXISTS users (
@@ -187,9 +208,7 @@ db.exec(`
 db.exec("CREATE INDEX IF NOT EXISTS edit_log_by_doc ON edit_log (jam_id, doc_id, seq)");
 db.exec("CREATE INDEX IF NOT EXISTS edit_log_by_time ON edit_log (jam_id, ts)");
 
-if ((db.pragma("user_version", { simple: true }) as number) === 0) {
-    db.pragma("user_version = 1");
-}
+db.pragma(`user_version = ${DB_VERSION}`);
 
 const COLORS = ["#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#d19a66"];
 const EMOJIS = [

@@ -406,6 +406,13 @@ const memberCount = db.prepare("SELECT COUNT(*) as n FROM members WHERE jam_id =
 const ownedJamCount = db.prepare("SELECT COUNT(*) as n FROM jams WHERE owner_id = ?");
 const membershipOf = db.prepare("SELECT role FROM members WHERE jam_id = ? AND user_id = ?");
 const setRole = db.prepare("UPDATE members SET role = ? WHERE jam_id = ? AND user_id = ?");
+const removeMember = db.prepare("DELETE FROM members WHERE jam_id = ? AND user_id = ?");
+const membersOf = db.prepare(`
+    SELECT u.id, u.name, u.color, u.avatar, u.picture, m.role
+    FROM members m JOIN users u ON u.id = m.user_id
+    WHERE m.jam_id = ?
+    ORDER BY m.role = 'owner' DESC, m.joined_at
+`);
 
 const mergeUsers = db.transaction((fromId: string, intoId: string) => {
     for (const m of membershipsOf.all(fromId) as { jam_id: string; role: string; joined_at: number }[]) {
@@ -824,9 +831,27 @@ function onlineUsers(room: JamRoom): User[] {
     return [...seen.values()];
 }
 
-function broadcastPresence(room: JamRoom) {
-    const msg = JSON.stringify({ type: "presence", online: onlineUsers(room) });
+function broadcastPresence(jamId: string) {
+    const room = rooms.get(jamId);
+    if (!room) return;
+    const msg = JSON.stringify({ type: "presence", online: onlineUsers(room), members: membersOf.all(jamId) });
     for (const p of room.peers) p.send(msg);
+}
+
+function broadcastProfile(userId: string) {
+    for (const { jam_id } of membershipsOf.all(userId) as { jam_id: string }[]) broadcastPresence(jam_id);
+}
+
+function disconnectMember(jamId: string, userId: string) {
+    for (const [ws, jam] of connectionJam) {
+        if (jam !== jamId || connectionUser.get(ws)?.id !== userId) continue;
+        sendError(ws, "not_a_member", "you're not in this jam anymore");
+        connectionJam.delete(ws);
+        rooms.get(jamId)?.peers.delete(ws);
+        ws.close(4001, "removed");
+    }
+    broadcastPresence(jamId);
+    dropRoomIfEmpty(jamId);
 }
 
 function dropRoomIfEmpty(jamId: string) {
@@ -950,11 +975,10 @@ app.post("/auth/github", async (c) => {
     setGithubLogin.run(gh.login, finalId);
 
     const updated = getUserById.get(finalId) as User;
-    let touched = false;
     for (const [conn, u] of connectionUser) {
-        if (u.id === user.id || u.id === finalId) { connectionUser.set(conn, updated); touched = true; }
+        if (u.id === user.id || u.id === finalId) connectionUser.set(conn, updated);
     }
-    if (touched) for (const room of rooms.values()) broadcastPresence(room);
+    broadcastProfile(finalId);
 
     return c.json({ user: updated, merged });
 });
@@ -1016,11 +1040,10 @@ app.patch("/me", async (c) => {
     if (picture !== undefined) setUserPicture(user.id, picture);
     const updated = getUserById.get(user.id) as User;
 
-    let touched = false;
     for (const [conn, u] of connectionUser) {
-        if (u.id === user.id) { connectionUser.set(conn, updated); touched = true; }
+        if (u.id === user.id) connectionUser.set(conn, updated);
     }
-    if (touched) for (const room of rooms.values()) broadcastPresence(room);
+    broadcastProfile(user.id);
 
     return c.json(updated);
 });
@@ -1102,7 +1125,21 @@ app.post("/jams/join", async (c) => {
         return c.json({ error: "that jam is full" }, 403);
     }
     insertMember.run(jam.id, user.id, "editor", Date.now());
+    broadcastPresence(jam.id);
     return c.json({ jamId: jam.id, name: jam.name, inviteCode: jam.invite_code });
+});
+
+app.delete("/jams/:id/members/me", (c) => {
+    const user = userFromRequest(c);
+    if (!user) return c.json({ error: "invalid token" }, 401);
+    const jamId = c.req.param("id");
+    const me = membershipOf.get(jamId, user.id) as { role: string } | undefined;
+    if (!me) return c.json({ error: "no such jam" }, 404);
+    if (me.role === "owner") return c.json({ error: "you own this jam, so you can't leave it" }, 403);
+
+    removeMember.run(jamId, user.id);
+    disconnectMember(jamId, user.id);
+    return c.json({ ok: true });
 });
 
 app.get("/jams/:id/stats", (c) => {
@@ -1201,7 +1238,7 @@ app.get("/jams/:id/blobs/:hash", async (c) => {
     })
 });
 
-const connectionJam = new Map<object, string>();
+const connectionJam = new Map<WSContext, string>();
 const lastHeard = new Map<WSContext, number>();
 const SILENT_MS = 90_000;
 
@@ -1280,7 +1317,7 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
             ws.send(JSON.stringify({ type: "snapshot", id, ...info }));
         }
         ws.send(JSON.stringify({ type: "synced" }));
-        broadcastPresence(room);
+        broadcastPresence(jam.id);
         return;
     }
 
@@ -1381,7 +1418,7 @@ app.get("/ws", upgradeWebSocket(() => ({
             const room = rooms.get(jamId);
             if (room) {
                 room.peers.delete(ws);
-                broadcastPresence(room);
+                broadcastPresence(jamId);
             }
             dropRoomIfEmpty(jamId);
         }

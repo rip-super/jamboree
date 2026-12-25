@@ -220,12 +220,22 @@
         const online = state.connection === "connected" ? state.online : [];
         const stack = online.slice(0, 6).map((/** @type {any} */ u) => avatar(u, "sm")).join("");
         const extra = online.length > 6 ? `<span class="avatar avatar-sm avatar-more">+${online.length - 6}</span>` : "";
-        const people = online.map((/** @type {any} */ u) => `
-            <li class="person">
+        const onlineIds = new Set(online.map((/** @type {any} */ u) => u.id));
+        const members = state.connection === "connected" ? state.members : [];
+        const person = (/** @type {any} */ u) => {
+            const isOnline = onlineIds.has(u.id);
+            const about = [u.id === state.me?.id && "you", u.role, !isOnline && "offline"].filter(Boolean).join(" · ");
+            return `
+            <li class="person${isOnline ? "" : " is-offline"}">
                 ${avatar(u, "sm")}
                 <span class="person-name">${esc(u.name)}</span>
-                ${u.id === state.me?.id ? `<span class="muted small">you</span>` : ""}
-            </li>`).join("");
+                <span class="person-about muted small">${esc(about)}</span>
+            </li>`;
+        };
+        const people = [
+            ...members.filter((/** @type {any} */ u) => onlineIds.has(u.id)),
+            ...members.filter((/** @type {any} */ u) => !onlineIds.has(u.id)),
+        ].map(person).join("");
 
         return `
         <section class="section jam">
@@ -237,9 +247,9 @@
             ${state.connection === "disconnected" ? `<button class="btn" data-action="reconnect">Reconnect</button>` : ""}
         </section>
 
-        ${online.length ? `
+        ${members.length ? `
         <section class="section">
-            <h3 class="heading">Online <span class="muted">${online.length}</span></h3>
+            <h3 class="heading">Members <span class="muted">${members.length}</span></h3>
             <ul class="people">${people}</ul>
         </section>` : ""}
 

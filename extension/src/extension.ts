@@ -236,6 +236,10 @@ interface OnlineUser {
     picture: string | null;
 }
 
+interface Member extends OnlineUser {
+    role?: string;
+}
+
 interface MyJam {
     jamId: string;
     name: string;
@@ -463,7 +467,7 @@ interface SyncHooks {
     onJamGone(reason: "deleted" | "not_member"): void,
     onOutdated(): void;
     onConnection(state: Connection): void;
-    onPresence(online: OnlineUser[]): void;
+    onPresence(online: OnlineUser[], members: Member[]): void;
 }
 
 // #endregion
@@ -1621,7 +1625,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         }
 
         if (msg.type === "presence") {
-            hooks.onPresence(msg.online);
+            hooks.onPresence(msg.online, msg.members ?? msg.online);
             return;
         }
 
@@ -1856,6 +1860,7 @@ interface SidebarState {
     connection: Connection;
     connectedAt: number | null;
     online: OnlineUser[];
+    members: Member[];
     myJams: MyJam[] | null;
     pictures: Record<string, string>;
     colors: string[];
@@ -2007,6 +2012,8 @@ export function activate(context: vscode.ExtensionContext) {
     let connection: Connection = "connecting";
     let connectedAt: number | null = null;
     let online: OnlineUser[] = [];
+    let members: Member[] = [];
+    let leaving = false;
     let myJams: MyJam[] | null = null;
     let pendingAnnounce: "joined" | "created" | null = null;
 
@@ -2056,8 +2063,9 @@ export function activate(context: vscode.ExtensionContext) {
             connection,
             connectedAt,
             online,
+            members,
             myJams,
-            pictures: picturesFor([identity?.picture, ...online.map((u) => u.picture)]),
+            pictures: picturesFor([identity?.picture, ...members.map((u) => u.picture)]),
             colors: COLORS,
             emojis: EMOJIS,
         }
@@ -2180,6 +2188,7 @@ export function activate(context: vscode.ExtensionContext) {
         connection = "connecting";
         connectedAt = null;
         online = [];
+        members = [];
         await setBinding(f.uri.fsPath, binding);
         changed();
 
@@ -2216,6 +2225,10 @@ export function activate(context: vscode.ExtensionContext) {
             onJamGone: (reason) => {
                 session?.dispose();
                 session = null;
+                if (leaving) {
+                    connection = "disconnected";
+                    return;
+                }
                 current = null;
                 online = [];
                 void setBinding(f.uri.fsPath, null);
@@ -2252,9 +2265,10 @@ export function activate(context: vscode.ExtensionContext) {
                 }
                 changed();
             },
-            onPresence: (users) => {
+            onPresence: (users, everyone) => {
                 if (current !== binding) return;
                 online = users;
+                members = everyone;
                 changed();
             }
         });
@@ -2422,22 +2436,61 @@ export function activate(context: vscode.ExtensionContext) {
         return { ok: true, error: null };
     }
 
-    async function leaveJam() {
-        if (!current || !folder) {
-            vscode.window.showInformationMessage("jamboree: you're not in a jam");
-            return;
-        }
-        const name = current.name;
+    async function disconnectFolder(f: vscode.WorkspaceFolder) {
         session?.dispose();
         session = null;
         current = null;
         online = [];
         connectedAt = null;
-        await setBinding(folder.uri.fsPath, null);
-        await resumeSaveActions(context, folder);
+        await setBinding(f.uri.fsPath, null);
+        await resumeSaveActions(context, f);
         changed();
+    }
+
+    async function leaveJam() {
+        if (!current || !folder) {
+            vscode.window.showInformationMessage("jamboree: you're not in a jam");
+            return;
+        }
+        const jam = current;
+        const owner = members.find((m) => m.id === identity?.userId)?.role === "owner";
+        const pick = owner
+            ? await vscode.window.showWarningMessage(
+                `You own "${jam.name}", so you can't leave it. Disconnect this folder instead?`,
+                { modal: true, detail: "Your files stay here, they just stop syncing. You can open the jam again from Your jams." },
+                "Just Disconnect",
+            )
+            : await vscode.window.showWarningMessage(
+                `Leave "${jam.name}"?`,
+                { modal: true, detail: "Leaving removes you from the jam, so you'd need an invite to come back. If you just disconnect, you can open it again from Your jams. Your files stay here either way." },
+                "Leave Jam",
+                "Just Disconnect",
+            );
+        if (!pick || current !== jam) return;
+
+        if (pick === "Leave Jam") {
+            leaving = true;
+            try {
+                const res = await api("DELETE", `/jams/${jam.jamId}/members/me`);
+                if (!res.ok && res.status !== 404) {
+                    const body = await res.json().catch(() => ({})) as { error?: string };
+                    vscode.window.showErrorMessage(`jamboree: couldn't leave "${jam.name}" (${body.error ?? `server said ${res.status}`})`);
+                    return;
+                }
+            } catch {
+                vscode.window.showErrorMessage(`jamboree: couldn't reach the server at ${serverUrl()}, so you're still in "${jam.name}"`);
+                return;
+            } finally {
+                leaving = false;
+                changed();
+            }
+        }
+
+        await disconnectFolder(folder);
         setTimeout(() => void refreshJams(), 400);
-        vscode.window.showInformationMessage(`jamboree: left "${name}". Your files are still here, they just aren't syncing anymore.`);
+        vscode.window.showInformationMessage(pick === "Leave Jam"
+            ? `jamboree: left "${jam.name}". Your files are still here, they just aren't syncing anymore.`
+            : `jamboree: disconnected from "${jam.name}". Your files are still here, and you can open it again from Your jams.`);
     }
 
     async function copyInviteCode() {
@@ -2599,15 +2652,7 @@ export function activate(context: vscode.ExtensionContext) {
         );
         if (ok !== "Sign Out") return;
 
-        if (current && folder) {
-            session?.dispose();
-            session = null;
-            current = null;
-            online = [];
-            connectedAt = null;
-            await setBinding(folder.uri.fsPath, null);
-            await resumeSaveActions(context, folder);
-        }
+        if (current && folder) await disconnectFolder(folder);
         try { await api("POST", "/auth/logout"); } catch { }
         await context.secrets.delete(tokenKey());
         identity = null;

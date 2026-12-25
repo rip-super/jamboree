@@ -5,7 +5,7 @@
 
    Code with Chaos and Friends! Real time jams in VSCode.
 
-  [Website](https://jamboree.sahildash.dev) - [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=rip-super.jamboree)
+  [Website](https://jamboree.sahildash.dev) - [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=rip-super.jamboree) - [Open VSX](https://open-vsx.org/extension/rip-super/jamboree)
 </div>
 
 Jamboree is a Vscode extension which turns any folder into a 'jam'. You can send your friends a link and they can all be editing the same files in real time (just like Google Docs) but in Vscode instead. No port forwarding, no config and no account needed!
@@ -20,7 +20,7 @@ Everyone get an actual copy of the project on their own machine so you can keep 
 
 ## try it
 
-1. install [jamboree from the marketplace](https://marketplace.visualstudio.com/items?itemName=rip-super.jamboree), or paste this into vscode's quick open Ctrl+P / Cmd+P):
+1. install jamboree from the [marketplace](https://marketplace.visualstudio.com/items?itemName=rip-super.jamboree) or [open vsx](https://open-vsx.org/extension/rip-super/jamboree) (for cursor and other editors), or paste this into vscode's quick open Ctrl+P / Cmd+P):
 
 ```
 

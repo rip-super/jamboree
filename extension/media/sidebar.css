@@ -73,7 +73,7 @@ code,
     width: var(--size);
     height: var(--size);
     border-radius: 50%;
-    background: color-mix(in srgb, var(--person) 22%, transparent);
+    background: color-mix(in srgb, var(--person) 22%, var(--vscode-sideBar-background, var(--vscode-editor-background)));
     box-shadow: inset 0 0 0 2px var(--person);
     font-size: calc(var(--size) * 0.55);
     line-height: 1;

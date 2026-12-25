@@ -183,6 +183,15 @@ function withEol(text: string, eol: string): string {
     return text.replace(/\r\n|\r|\n/g, eol);
 }
 
+function offsetAt(text: string, position: vscode.Position): number {
+    return text.split(/(\r\n|\r|\n)/).slice(0, position.line * 2).join("").length + position.character;
+}
+
+function positionAt(text: string, offset: number): vscode.Position {
+    const lines = text.slice(0, offset).split(/\r\n|\r|\n/);
+    return new vscode.Position(lines.length - 1, lines[lines.length - 1].length);
+}
+
 function takeChanges(ytext: Y.Text, changes: readonly vscode.TextDocumentContentChangeEvent[], text: string) {
     const before = text.length - changes.reduce((n, change) => n + change.text.length - change.rangeLength, 0);
     if (before === ytext.length) {
@@ -1208,13 +1217,14 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         return marks;
     }
 
-    function offsetOf(file: string, position: string | undefined): number | null {
+    function locate(file: string, position: string | undefined): vscode.Position | null {
         const ydoc = docs.get(file);
         if (!ydoc || !position) return null;
         try {
             const relative = Y.decodeRelativePosition(new Uint8Array(Buffer.from(position, "base64")));
             const absolute = Y.createAbsolutePositionFromRelativePosition(relative, ydoc);
-            return absolute?.type === ydoc.getText("content") ? absolute.index : null;
+            const ytext = ydoc.getText("content");
+            return absolute?.type === ytext ? positionAt(ytext.toString(), absolute.index) : null;
         } catch {
             return null;
         }
@@ -1234,15 +1244,14 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
 
     function drawFriend(friend: FriendCursor, marks: CursorMarks) {
         const path = pathOfId.get(friend.file);
-        const anchor = offsetOf(friend.file, friend.anchor);
-        const head = offsetOf(friend.file, friend.head);
+        const anchor = locate(friend.file, friend.anchor);
+        const head = locate(friend.file, friend.head);
         for (const editor of vscode.window.visibleTextEditors) {
             const caret: vscode.Range[] = [];
             const selection: vscode.Range[] = [];
-            if (path && anchor !== null && head !== null && relPath(editor.document.uri) === path) {
-                const at = editor.document.positionAt(head);
-                caret.push(new vscode.Range(at, at));
-                if (anchor !== head) selection.push(new vscode.Range(editor.document.positionAt(anchor), at));
+            if (path && anchor && head && relPath(editor.document.uri) === path) {
+                caret.push(new vscode.Range(head, head));
+                if (!anchor.isEqual(head)) selection.push(new vscode.Range(anchor, head));
             }
             const label = Date.now() < marks.labelUntil ? caret : [];
             const onFirstLine = caret[0]?.start.line === 0;
@@ -1275,11 +1284,12 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         if (!editor || !file) return { file: null };
         const ytext = (mirrors.get(file) ?? docs.get(file))?.getText("content");
         if (!ytext) return { file };
-        const locate = (position: vscode.Position) => {
-            const offset = Math.min(editor.document.offsetAt(position), ytext.length);
+        const text = ytext.toString();
+        const relative = (position: vscode.Position) => {
+            const offset = Math.min(offsetAt(text, position), text.length);
             return Buffer.from(Y.encodeRelativePosition(Y.createRelativePositionFromTypeIndex(ytext, offset))).toString("base64");
         };
-        return { file, anchor: locate(editor.selection.anchor), head: locate(editor.selection.active) };
+        return { file, anchor: relative(editor.selection.anchor), head: relative(editor.selection.active) };
     }
 
     let cursorTimer: NodeJS.Timeout | undefined;
@@ -2486,8 +2496,12 @@ export function activate(context: vscode.ExtensionContext) {
         if (!folder) return;
         const here = members.filter((m) => files[m.id] && vscode.Uri.joinPath(folder.uri, files[m.id]).toString() === uri.toString());
         if (here.length === 0) return;
-        const badge = here.slice(0, 2).map((m) => m.avatar ?? "●").join("");
-        return { badge, tooltip: `${here.map((m) => m.name).join(", ")} ${here.length === 1 ? "is" : "are"} here` };
+        const color = COLORS.indexOf(here[0].color.toLowerCase());
+        return {
+            badge: here.length === 1 ? "●" : "●●",
+            color: here.length === 1 && color !== -1 ? new vscode.ThemeColor(`jamboree.person${color + 1}`) : undefined,
+            tooltip: `${here.map((m) => m.name).join(", ")} ${here.length === 1 ? "is" : "are"} here`,
+        };
     }
 
     function changed() {

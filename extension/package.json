@@ -22,6 +22,78 @@
     ],
     "main": "./dist/extension.js",
     "contributes": {
+        "colors": [
+            {
+                "id": "jamboree.person1",
+                "description": "Marks files a friend with the red profile color is in.",
+                "defaults": {
+                    "dark": "#e06c75",
+                    "light": "#e06c75",
+                    "highContrast": "#e06c75",
+                    "highContrastLight": "#e06c75"
+                }
+            },
+            {
+                "id": "jamboree.person2",
+                "description": "Marks files a friend with the green profile color is in.",
+                "defaults": {
+                    "dark": "#98c379",
+                    "light": "#98c379",
+                    "highContrast": "#98c379",
+                    "highContrastLight": "#98c379"
+                }
+            },
+            {
+                "id": "jamboree.person3",
+                "description": "Marks files a friend with the yellow profile color is in.",
+                "defaults": {
+                    "dark": "#e5c07b",
+                    "light": "#e5c07b",
+                    "highContrast": "#e5c07b",
+                    "highContrastLight": "#e5c07b"
+                }
+            },
+            {
+                "id": "jamboree.person4",
+                "description": "Marks files a friend with the blue profile color is in.",
+                "defaults": {
+                    "dark": "#61afef",
+                    "light": "#61afef",
+                    "highContrast": "#61afef",
+                    "highContrastLight": "#61afef"
+                }
+            },
+            {
+                "id": "jamboree.person5",
+                "description": "Marks files a friend with the purple profile color is in.",
+                "defaults": {
+                    "dark": "#c678dd",
+                    "light": "#c678dd",
+                    "highContrast": "#c678dd",
+                    "highContrastLight": "#c678dd"
+                }
+            },
+            {
+                "id": "jamboree.person6",
+                "description": "Marks files a friend with the cyan profile color is in.",
+                "defaults": {
+                    "dark": "#56b6c2",
+                    "light": "#56b6c2",
+                    "highContrast": "#56b6c2",
+                    "highContrastLight": "#56b6c2"
+                }
+            },
+            {
+                "id": "jamboree.person7",
+                "description": "Marks files a friend with the orange profile color is in.",
+                "defaults": {
+                    "dark": "#d19a66",
+                    "light": "#d19a66",
+                    "highContrast": "#d19a66",
+                    "highContrastLight": "#d19a66"
+                }
+            }
+        ],
         "commands": [
             {
                 "command": "jamboree.createJam",

@@ -557,6 +557,7 @@ const MAX_CHAT_MESSAGES = 1000;
 const CURSOR_SEND_MS = 100;
 const CURSOR_DRAW_MS = 30;
 const CURSOR_LABEL_MS = 2000;
+const IMAGE_FILE = /\.(png|jpe?g|gif|webp|bmp|ico|avif)$/i;
 
 function cursorMarks(name: string, color: string) {
     const overlay = (contentText: string, css: string) => vscode.window.createTextEditorDecorationType({
@@ -1366,14 +1367,18 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
 
         if (followed.file !== friend.file) {
             const following = followed;
-            if (!await pathExists(uri)) {
+            if (!isOurs(path!, friend.file) || !await pathExists(uri)) {
                 setTimeout(drawFriendsSoon, 500);
                 return;
             }
             if (stopped || followed !== following || following.file === friend.file) return;
             Object.assign(following, { file: friend.file, opened: false, inView: false });
             if (activeFile() !== friend.file) {
-                try { await vscode.commands.executeCommand("vscode.open", uri, { preserveFocus: true, preview: true }); } catch { }
+                const options = { preserveFocus: true, preview: true };
+                try {
+                    if (IMAGE_FILE.test(path!)) await vscode.commands.executeCommand("vscode.open", uri, options);
+                    else await vscode.commands.executeCommand("vscode.openWith", uri, "default", options);
+                } catch { }
                 drawFriendsSoon();
                 return;
             }
@@ -2782,8 +2787,12 @@ export function activate(context: vscode.ExtensionContext) {
 
     async function openCodeRef(path: string, from: number, to: number) {
         if (!folder) return;
+        if (!session) {
+            showInfo("jamboree: you're offline, so that link can't open right now");
+            return;
+        }
         const uri = isSafePath(path) && !isAlwaysLocal(path) ? vscode.Uri.joinPath(folder.uri, path) : null;
-        if (!uri || !await pathExists(uri)) {
+        if (!uri || !session.pathOf(uri) || !await pathExists(uri)) {
             showInfo(`jamboree: ${path} isn't in this jam anymore`);
             return;
         }

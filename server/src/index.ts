@@ -705,7 +705,7 @@ function indexTree(room: JamRoom) {
     }
 }
 
-function sanitizeTree(room: JamRoom) {
+function sanitizeTree(room: JamRoom): boolean {
     const paths = treePaths(room);
     const owners = new Set<string>();
     const drop: string[] = [];
@@ -715,6 +715,7 @@ function sanitizeTree(room: JamRoom) {
         else owners.add(entry.id);
     }
     if (drop.length) room.tree.transact(() => { for (const path of drop) paths.delete(path); }, "server");
+    return drop.length > 0;
 }
 
 function purgeFile(jamId: string, room: JamRoom, fileId: string) {
@@ -1227,7 +1228,8 @@ app.delete("/jams/:id/members/me", (c) => {
     return c.json({ ok: true });
 });
 
-const ownerOnly: MiddlewareHandler = async (c, next) => {
+const ownerOnly: MiddlewareHandler<{ Variables: { body: any } }> = async (c, next) => {
+    c.set("body", await c.req.json().catch(() => null) ?? {});
     const user = userFromRequest(c);
     if (!user) return c.json({ error: "invalid token" }, 401);
     const me = membershipOf.get(c.req.param("id"), user.id) as { role: string } | undefined;
@@ -1248,10 +1250,10 @@ app.delete("/jams/:id/members/:userId", ownerOnly, (c) => {
     return c.json({ ok: true });
 });
 
-app.patch("/jams/:id/members/:userId", ownerOnly, async (c) => {
+app.patch("/jams/:id/members/:userId", ownerOnly, (c) => {
     const jamId = c.req.param("id");
     const userId = c.req.param("userId");
-    const body = await c.req.json().catch(() => null) ?? {};
+    const body = c.get("body");
     if (!GIVEN_ROLES.has(body.role)) return c.json({ error: "role must be editor or viewer" }, 400);
     const member = membershipOf.get(jamId, userId) as { role: string } | undefined;
     if (!member) return c.json({ error: "they're not in this jam" }, 404);
@@ -1271,9 +1273,9 @@ app.delete("/jams/:id/bans/:userId", ownerOnly, (c) => {
     return c.json({ ok: true });
 });
 
-app.patch("/jams/:id", ownerOnly, async (c) => {
+app.patch("/jams/:id", ownerOnly, (c) => {
     const jamId = c.req.param("id");
-    const body = await c.req.json().catch(() => null) ?? {};
+    const body = c.get("body");
     const jam = getJamById.get(jamId) as Jam;
     const { name = jam.name, locked = !!jam.locked, defaultRole = jam.default_role } = body;
     if (typeof name !== "string" || !name.trim() || name.trim().length > 100) return c.json({ error: "name must be 1-100 characters" }, 400);
@@ -1301,9 +1303,9 @@ app.delete("/jams/:id", ownerOnly, (c) => {
     return c.json({ ok: true });
 });
 
-app.post("/jams/:id/owner", ownerOnly, async (c) => {
+app.post("/jams/:id/owner", ownerOnly, (c) => {
     const jamId = c.req.param("id");
-    const body = await c.req.json().catch(() => null) ?? {};
+    const body = c.get("body");
     const userId = typeof body.userId === "string" ? body.userId : "";
     const member = membershipOf.get(jamId, userId) as { role: string } | undefined;
     if (!member) return c.json({ error: "they're not in this jam" }, 404);
@@ -1546,8 +1548,15 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
             sendError(ws, "bad_client", "that tree edit isn't from your session");
             return;
         }
-        Y.applyUpdate(room.tree, update, ws);
-        sanitizeTree(room);
+        let cleaned = false;
+        room.tree.transact(() => {
+            try {
+                Y.applyUpdate(room.tree, update, ws);
+            } finally {
+                cleaned = sanitizeTree(room);
+            }
+        }, ws);
+        if (cleaned) ws.send(JSON.stringify({ type: "tree", update: Buffer.from(Y.encodeStateAsUpdate(room.tree)).toString("base64") }));
         return;
     }
 

@@ -465,26 +465,35 @@ function setReadOnly(context: vscode.ExtensionContext, folder: vscode.WorkspaceF
     return readOnlyWork;
 }
 
+async function writeFilesSetting(folder: vscode.WorkspaceFolder, key: string, value: object | undefined) {
+    for (let tries = 0; tries < 5; tries++) {
+        if (tries > 0) await sleep(200 * tries);
+        try { await vscode.workspace.getConfiguration("files", folder.uri).update(key, value, vscode.ConfigurationTarget.Workspace); } catch { }
+        const saved = vscode.workspace.getConfiguration("files", folder.uri).inspect(key)?.workspaceValue;
+        if (JSON.stringify(saved) === JSON.stringify(value)) return;
+    }
+    throw new Error(`couldn't change files.${key}`);
+}
+
 async function writeReadOnly(context: vscode.ExtensionContext, folder: vscode.WorkspaceFolder, on: boolean) {
     const all = { ...context.globalState.get<Record<string, ReadOnlyBackup>>(READ_ONLY_KEY, {}) };
     const id = pathKey(folder.uri.fsPath);
     const backup = all[id];
     if (on === !!backup) return;
 
-    const config = vscode.workspace.getConfiguration("files", folder.uri);
-    const write = (key: string, value: object | undefined) => config.update(key, value, vscode.ConfigurationTarget.Workspace);
     if (on) {
+        const config = vscode.workspace.getConfiguration("files", folder.uri);
         const include = config.inspect<object>("readonlyInclude")?.workspaceValue;
         const exclude = config.inspect<object>("readonlyExclude")?.workspaceValue;
         const createdFile = !await pathExists(vscode.Uri.joinPath(folder.uri, ".vscode", "settings.json"));
         all[id] = { createdFile, include, exclude };
         await context.globalState.update(READ_ONLY_KEY, all);
-        await write("readonlyExclude", { ...exclude, "**/.vscode/**": true, "**/.env*": true });
-        await write("readonlyInclude", { ...include, "**": true });
+        await writeFilesSetting(folder, "readonlyExclude", { ...exclude, "**/.vscode/**": true, "**/.env*": true });
+        await writeFilesSetting(folder, "readonlyInclude", { ...include, "**": true });
         return;
     }
-    await write("readonlyInclude", backup.include);
-    await write("readonlyExclude", backup.exclude);
+    await writeFilesSetting(folder, "readonlyInclude", backup.include);
+    await writeFilesSetting(folder, "readonlyExclude", backup.exclude);
     if (backup.createdFile) await removeEmptySettingsFile(folder);
     delete all[id];
     await context.globalState.update(READ_ONLY_KEY, all);
@@ -493,6 +502,23 @@ async function writeReadOnly(context: vscode.ExtensionContext, folder: vscode.Wo
 async function restoreSettings(context: vscode.ExtensionContext, folder: vscode.WorkspaceFolder) {
     await setReadOnly(context, folder, false);
     await resumeSaveActions(context, folder);
+}
+
+function withoutLinks(text: string): string {
+    return text.replaceAll("](", "] (");
+}
+
+function showInfo(message: string, ...buttons: string[]) {
+    return vscode.window.showInformationMessage(withoutLinks(message), ...buttons);
+}
+
+function showError(message: string, ...buttons: string[]) {
+    return vscode.window.showErrorMessage(withoutLinks(message), ...buttons);
+}
+
+function showWarning(message: string, first?: vscode.MessageOptions | string, ...buttons: string[]) {
+    if (typeof first === "string") return vscode.window.showWarningMessage(withoutLinks(message), first, ...buttons);
+    return vscode.window.showWarningMessage(withoutLinks(message), first ?? {}, ...buttons);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -655,7 +681,9 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     });
 
     async function readLocal(path: string): Promise<Uint8Array | null> {
-        try { return await vscode.workspace.fs.readFile(vscode.Uri.joinPath(folder.uri, path)); } catch { return null; }
+        const uri = jamUri(path);
+        if (!uri) return null;
+        try { return await vscode.workspace.fs.readFile(uri); } catch { return null; }
     }
 
     async function loadJamConfig(fallback?: Uint8Array) {
@@ -669,7 +697,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             const patterns = (value: unknown) => (Array.isArray(value) ? value : value === undefined ? [] : [value]).filter((p) => typeof p === "string");
             jamConfig = { snapshot: patterns(parsed.snapshot), local: ignoreLib().add(patterns(parsed.local)) };
         } catch {
-            vscode.window.showWarningMessage("jamboree: jam.json isn't valid JSON, so new changes in it are being ignored. Files it should keep on your computer might get shared.");
+            showWarning("jamboree: jam.json isn't valid JSON, so new changes in it are being ignored. Files it should keep on your computer might get shared.");
         }
     }
 
@@ -794,13 +822,13 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         if (status === 507) {
             if (!stopped && !warnedJamFull) {
                 warnedJamFull = true;
-                vscode.window.showWarningMessage(`jamboree: couldn't upload ${path} because this jam is out of space. Code still syncs, but new images, lockfiles and other big files won't reach your friends until some are deleted from the jam.`);
+                showWarning(`jamboree: couldn't upload ${path} because this jam is out of space. Code still syncs, but new images, lockfiles and other big files won't reach your friends until some are deleted from the jam.`);
             }
             return false;
         }
         if (status === null || status === 413) {
             if (!stopped && pathOfId.has(entry.id)) {
-                vscode.window.showWarningMessage(`jamboree: couldn't upload ${path}${status === 413 ? " because it's too big" : ""}. Your friends don't have this version.`);
+                showWarning(`jamboree: couldn't upload ${path}${status === 413 ? " because it's too big" : ""}. Your friends don't have this version.`);
             }
             return false;
         }
@@ -1172,7 +1200,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     }
 
     function announceNotLive(path: string) {
-        vscode.window.showInformationMessage(`jamboree: ${path} is too big to sync live now (or isn't text anymore), so it syncs whenever it's saved instead.`);
+        showInfo(`jamboree: ${path} is too big to sync live now (or isn't text anymore), so it syncs whenever it's saved instead.`);
     }
 
     function removeFromTree(path: string) {
@@ -1227,9 +1255,10 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     }
 
     async function saveLostCopy(path: string, bytes: Uint8Array, winner = "someone else") {
+        if (!jamUri(path)) return;
         const stamp = new Date().toISOString().replace(/[:.]/g, "-");
         await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(folder.uri, CONFLICTS_DIR, stamp, path), bytes);
-        vscode.window.showWarningMessage(
+        showWarning(
             `jamboree: ${winner} changed ${path} at the same time, and their version won. Yours is saved under ${CONFLICTS_DIR}/${stamp}/.`,
         );
     }
@@ -1547,7 +1576,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         for (const path of paths.keys()) if (isGitignoreFile(path)) await loadGitignore(parentDir(path));
         await flushBaselineNow();
         if (conflicts > 0) {
-            vscode.window.showWarningMessage(
+            showWarning(
                 `jamboree: ${conflicts} file(s) changed here and in the jam while you were apart. ` +
                 `Your version${conflicts === 1 ? " is" : "s are"} saved under ${CONFLICTS_DIR}/${stamp}/, and the jam's version is now live.`,
             );
@@ -1695,7 +1724,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                         await startWatching();
                     } catch (err) {
                         console.error("jamboree: couldn't finish syncing", err);
-                        vscode.window.showErrorMessage(`jamboree: something went wrong while syncing "${jam.name}", so changes aren't syncing. Reload the window to try again. (${err})`);
+                        showError(`jamboree: something went wrong while syncing "${jam.name}", so changes aren't syncing. Reload the window to try again. (${err})`);
                     }
                 });
             }
@@ -1789,7 +1818,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         const message = opened
             ? `jamboree: lost connection to "${jam.name}". Trying to reconnect. Edits you make now will sync once you're back.`
             : `jamboree: couldn't reach the server at ${serverUrl()}`;
-        vscode.window.showWarningMessage(message, "Reconnect Now").then((pick) => {
+        showWarning(message, "Reconnect Now").then((pick) => {
             if (pick) vscode.commands.executeCommand("jamboree.reconnect");
         });
     });
@@ -2297,7 +2326,7 @@ export function activate(context: vscode.ExtensionContext) {
     async function confirmFolderShare(uri: vscode.Uri, label: string, jamName: string): Promise<boolean> {
         const entries = await vscode.workspace.fs.readDirectory(uri);
         if (!entries.some(([name]) => !name.startsWith("."))) return true;
-        const ok = await vscode.window.showWarningMessage(
+        const ok = await showWarning(
             `"${label}" already has files in it. They'll be shared with everyone in "${jamName}". Join anyway?`,
             { modal: true },
             "Join Anyway",
@@ -2329,7 +2358,7 @@ export function activate(context: vscode.ExtensionContext) {
 
         try {
             if (await pauseSaveActions(context, f)) {
-                vscode.window.showInformationMessage("jamboree: format on save is off while you're in this jam, so it can't rewrite what friends are typing. It comes back when you leave.");
+                showInfo("jamboree: format on save is off while you're in this jam, so it can't rewrite what friends are typing. It comes back when you leave.");
             }
         } catch { }
 
@@ -2370,7 +2399,7 @@ export function activate(context: vscode.ExtensionContext) {
                 void restoreSettings(context, f);
                 changed();
                 void refreshJams();
-                vscode.window.showErrorMessage(reason === "deleted"
+                showError(reason === "deleted"
                     ? `jamboree: ${deletedBy ? `${deletedBy} deleted "${binding.name}"` : `"${binding.name}" no longer exists on the server`}, so it isn't syncing anymore. Your copy is still at ${displayPath(f.uri)}.`
                     : reason === "banned"
                     ? `jamboree: you've been banned from "${binding.name}", so you've been disconnected. Your files are untouched.`
@@ -2382,12 +2411,12 @@ export function activate(context: vscode.ExtensionContext) {
                 connection = "disconnected";
                 online = [];
                 changed();
-                vscode.window.showErrorMessage("jamboree: the server needs a newer version of Jamboree. Update the extension, then reconnect.");
+                showError("jamboree: the server needs a newer version of Jamboree. Update the extension, then reconnect.");
             },
             onRoleChanged: (role) => {
                 if (current !== binding) return;
                 session = null;
-                vscode.window.showInformationMessage(role === "viewer"
+                showInfo(role === "viewer"
                     ? `jamboree: you're a viewer in "${binding.name}" now, so files here are read-only.`
                     : `jamboree: you ${role === "owner" ? "own" : "can edit files in"} "${binding.name}" now. Your own files in this folder get shared too.`);
                 void begin(f, binding, true);
@@ -2419,7 +2448,7 @@ export function activate(context: vscode.ExtensionContext) {
                 const oldRole = myRole();
                 online = users;
                 members = everyone;
-                if (oldRole && oldRole !== "owner" && isOwner()) vscode.window.showInformationMessage(`jamboree: you own "${binding.name}" now`);
+                if (oldRole && oldRole !== "owner" && isOwner()) showInfo(`jamboree: you own "${binding.name}" now`);
                 changed();
             }
         });
@@ -2430,7 +2459,7 @@ export function activate(context: vscode.ExtensionContext) {
             try {
                 await getIdentity();
             } catch {
-                if (!quiet) vscode.window.showErrorMessage(`jamboree: still can't reach the server at ${serverUrl()}`);
+                if (!quiet) showError(`jamboree: still can't reach the server at ${serverUrl()}`);
                 if (current) retrySoon(current);
                 return;
             }
@@ -2492,13 +2521,13 @@ export function activate(context: vscode.ExtensionContext) {
 
     function announce(binding: JamBinding, action: "joined" | "created") {
         if (action === "created") {
-            vscode.window.showInformationMessage(`jamboree: created "${binding.name}". Invite code: ${binding.inviteCode}`, "Copy Link", "Copy Code")
+            showInfo(`jamboree: created "${binding.name}". Invite code: ${binding.inviteCode}`, "Copy Link", "Copy Code")
                 .then((pick) => {
                     if (pick === "Copy Link") vscode.env.clipboard.writeText(inviteLink(binding.inviteCode));
                     if (pick === "Copy Code") vscode.env.clipboard.writeText(binding.inviteCode);
                 });
         } else {
-            vscode.window.showInformationMessage(`jamboree: joined "${binding.name}"`);
+            showInfo(`jamboree: joined "${binding.name}"`);
         }
     }
 
@@ -2516,7 +2545,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     async function createJam(where?: "here" | "other") {
         if (current) {
-            vscode.window.showErrorMessage(`jamboree: you're already in "${current.name}". Leave it first.`);
+            showError(`jamboree: you're already in "${current.name}". Leave it first.`);
             return;
         }
         const name = (await vscode.window.showInputBox({ prompt: "Name your jam", value: folder?.name ?? "", placeHolder: "my-jam" }))?.trim();
@@ -2528,7 +2557,7 @@ export function activate(context: vscode.ExtensionContext) {
         if (!target) return;
 
         if (!target.isNew) {
-            const ok = await vscode.window.showWarningMessage(
+            const ok = await showWarning(
                 `Everything in "${folderLabel(target.uri)}" (except node_modules, .git, .vscode, .env files and anything in .gitignore) will be shared with anyone who joins this jam.`,
                 { modal: true },
                 "Create Jam",
@@ -2540,14 +2569,14 @@ export function activate(context: vscode.ExtensionContext) {
             const res = await api("POST", "/jams", { name });
             if (!res.ok) {
                 const body = await res.json().catch(() => ({})) as { error?: string };
-                vscode.window.showErrorMessage(`jamboree: couldn't create the jam (${body.error ?? `server said ${res.status}`})`);
+                showError(`jamboree: couldn't create the jam (${body.error ?? `server said ${res.status}`})`);
                 return;
             }
             const jam = await res.json() as { jamId: string; name: string; inviteCode: string };
             void refreshJams();
             await switchToJam(target, { jamId: jam.jamId, name: jam.name, inviteCode: jam.inviteCode }, "created");
         } catch (err) {
-            vscode.window.showErrorMessage(`jamboree: couldn't create the jam (${err})`);
+            showError(`jamboree: couldn't create the jam (${err})`);
         }
     }
 
@@ -2599,17 +2628,17 @@ export function activate(context: vscode.ExtensionContext) {
 
     async function leaveJam() {
         if (!current || !folder) {
-            vscode.window.showInformationMessage("jamboree: you're not in a jam");
+            showInfo("jamboree: you're not in a jam");
             return;
         }
         const jam = current;
         const pick = isOwner()
-            ? await vscode.window.showWarningMessage(
+            ? await showWarning(
                 `You own "${jam.name}", so you can't leave it. Disconnect this folder instead?`,
                 { modal: true, detail: "Your files stay here, they just stop syncing. You can open the jam again from Your jams. To leave for good, make someone else the owner first, or delete the jam." },
                 "Just Disconnect",
             )
-            : await vscode.window.showWarningMessage(
+            : await showWarning(
                 `Leave "${jam.name}"?`,
                 { modal: true, detail: "Leaving removes you from the jam, so you'd need an invite to come back. If you just disconnect, you can open it again from Your jams. Your files stay here either way." },
                 "Leave Jam",
@@ -2623,11 +2652,11 @@ export function activate(context: vscode.ExtensionContext) {
                 const res = await api("DELETE", `/jams/${jam.jamId}/members/me`);
                 if (!res.ok && res.status !== 404) {
                     const body = await res.json().catch(() => ({})) as { error?: string };
-                    vscode.window.showErrorMessage(`jamboree: couldn't leave "${jam.name}" (${body.error ?? `server said ${res.status}`})`);
+                    showError(`jamboree: couldn't leave "${jam.name}" (${body.error ?? `server said ${res.status}`})`);
                     return;
                 }
             } catch {
-                vscode.window.showErrorMessage(`jamboree: couldn't reach the server at ${serverUrl()}, so you're still in "${jam.name}"`);
+                showError(`jamboree: couldn't reach the server at ${serverUrl()}, so you're still in "${jam.name}"`);
                 return;
             } finally {
                 leaving = false;
@@ -2637,22 +2666,22 @@ export function activate(context: vscode.ExtensionContext) {
 
         await disconnectFolder(folder);
         setTimeout(() => void refreshJams(), 400);
-        vscode.window.showInformationMessage(pick === "Leave Jam"
+        showInfo(pick === "Leave Jam"
             ? `jamboree: left "${jam.name}". Your files are still here, they just aren't syncing anymore.`
             : `jamboree: disconnected from "${jam.name}". Your files are still here, and you can open it again from Your jams.`);
     }
 
     async function ownerRequest(method: string, path: string, body?: unknown): Promise<Response | null> {
         if (!current || !isOwner()) {
-            vscode.window.showErrorMessage("jamboree: only the jam's owner can do that");
+            showError("jamboree: only the jam's owner can do that");
             return null;
         }
         try {
             const res = await api(method, `/jams/${current.jamId}${path}`, body);
             if (res.ok) return res;
-            vscode.window.showErrorMessage(`jamboree: that didn't work. ${await refusal(res)}`);
+            showError(`jamboree: that didn't work. ${await refusal(res)}`);
         } catch {
-            vscode.window.showErrorMessage(`jamboree: couldn't reach the server at ${serverUrl()}`);
+            showError(`jamboree: couldn't reach the server at ${serverUrl()}`);
         }
         return null;
     }
@@ -2684,33 +2713,33 @@ export function activate(context: vscode.ExtensionContext) {
         if (action === "transfer") return transferJam(id, name);
         if (action === "role") {
             if (await ownerRequest("PATCH", `/members/${id}`, { role: otherRole })) {
-                vscode.window.showInformationMessage(`jamboree: ${name} is ${otherRole === "editor" ? "an editor" : "a viewer"} now`);
+                showInfo(`jamboree: ${name} is ${otherRole === "editor" ? "an editor" : "a viewer"} now`);
             }
             return;
         }
         if (!await ownerRequest("DELETE", `/members/${id}${action === "ban" ? "?ban=1" : ""}`)) return;
 
-        const pick = await vscode.window.showInformationMessage(action === "ban"
+        const pick = await showInfo(action === "ban"
             ? `jamboree: banned ${name}. They could still come back as a new guest, so you might want a new invite code too.`
             : `jamboree: kicked ${name}. The old invite code still works for them unless you make a new one.`, "New Invite Code");
         if (pick) await newInviteCode();
     }
 
     async function transferJam(userId: string, name: string) {
-        const ok = await vscode.window.showWarningMessage(
+        const ok = await showWarning(
             `Make ${name} the owner of "${current?.name}"?`,
             { modal: true, detail: "You become an editor, and only they can give it back." },
             "Make Owner",
         );
         if (ok === "Make Owner" && await ownerRequest("POST", "/owner", { userId })) {
-            vscode.window.showInformationMessage(`jamboree: ${name} owns the jam now, and you're an editor`);
+            showInfo(`jamboree: ${name} owns the jam now, and you're an editor`);
         }
     }
 
     async function renameJam() {
         const name = (await vscode.window.showInputBox({ prompt: "Rename the jam for everyone", value: current?.name }))?.trim();
         if (!name || name === current?.name) return;
-        if (await ownerRequest("PATCH", "", { name })) vscode.window.showInformationMessage(`jamboree: renamed the jam to "${name}"`);
+        if (await ownerRequest("PATCH", "", { name })) showInfo(`jamboree: renamed the jam to "${name}"`);
     }
 
     async function deleteJam() {
@@ -2720,7 +2749,7 @@ export function activate(context: vscode.ExtensionContext) {
             title: `Delete "${name}" for everyone?`,
             prompt: "This removes the jam and its history from the server for good. Everyone keeps the files on their own computer. Type the jam's name to confirm.",
             placeHolder: name,
-            validateInput: (value) => value.trim() === name ? null : `Type "${name}" to delete it`,
+            validateInput: (value) => value.trim() === name ? null : withoutLinks(`Type "${name}" to delete it`),
         });
         if (typed?.trim() !== name) return;
 
@@ -2733,7 +2762,7 @@ export function activate(context: vscode.ExtensionContext) {
         }
         await disconnectFolder(folder);
         void refreshJams();
-        vscode.window.showInformationMessage(`jamboree: deleted "${name}". Your files are still here.`);
+        showInfo(`jamboree: deleted "${name}". Your files are still here.`);
     }
 
     async function manageBans() {
@@ -2741,19 +2770,19 @@ export function activate(context: vscode.ExtensionContext) {
         if (!res) return;
         const banned = await res.json() as { id: string; name: string }[];
         if (!banned.length) {
-            vscode.window.showInformationMessage("jamboree: nobody is banned from this jam");
+            showInfo("jamboree: nobody is banned from this jam");
             return;
         }
         const pick = await vscode.window.showQuickPick(banned.map((b) => ({ label: b.name, id: b.id })), { title: "Pick someone to unban" });
         if (pick && await ownerRequest("DELETE", `/bans/${pick.id}`)) {
-            vscode.window.showInformationMessage(`jamboree: unbanned ${pick.label}. They can join again with an invite code.`);
+            showInfo(`jamboree: unbanned ${pick.label}. They can join again with an invite code.`);
         }
     }
 
     async function toggleLock() {
         const locked = !current?.locked;
         if (!await ownerRequest("PATCH", "", { locked })) return;
-        vscode.window.showInformationMessage(locked
+        showInfo(locked
             ? "jamboree: locked the jam. Nobody new can join until you unlock it."
             : "jamboree: unlocked the jam. Invites work again.");
     }
@@ -2764,12 +2793,12 @@ export function activate(context: vscode.ExtensionContext) {
             { label: "$(eye) Viewers", description: "can only look, until you make them an editor", role: "viewer" },
         ], { title: "New people join as…" });
         if (pick && await ownerRequest("PATCH", "", { defaultRole: pick.role })) {
-            vscode.window.showInformationMessage(`jamboree: new people join as ${pick.role}s now`);
+            showInfo(`jamboree: new people join as ${pick.role}s now`);
         }
     }
 
     async function newInviteCode() {
-        const ok = await vscode.window.showWarningMessage(
+        const ok = await showWarning(
             "Make a new invite code?",
             { modal: true, detail: "The old code and link stop working. Everyone already in the jam stays in." },
             "New Code",
@@ -2778,17 +2807,17 @@ export function activate(context: vscode.ExtensionContext) {
         const res = await ownerRequest("POST", "/invite");
         if (!res) return;
         const { inviteCode } = await res.json() as { inviteCode: string };
-        const pick = await vscode.window.showInformationMessage(`jamboree: the new invite code is ${inviteCode}`, "Copy Link", "Copy Code");
+        const pick = await showInfo(`jamboree: the new invite code is ${inviteCode}`, "Copy Link", "Copy Code");
         if (pick) await vscode.env.clipboard.writeText(pick === "Copy Link" ? inviteLink(inviteCode) : inviteCode);
     }
 
     async function copyInviteCode() {
         if (!current) {
-            vscode.window.showErrorMessage("jamboree: you're not in a jam");
+            showError("jamboree: you're not in a jam");
             return;
         }
         await vscode.env.clipboard.writeText(current.inviteCode);
-        vscode.window.showInformationMessage(`jamboree: copied invite code ${current.inviteCode}`);
+        showInfo(`jamboree: copied invite code ${current.inviteCode}`);
     }
 
     function inviteLink(code: string): string {
@@ -2797,11 +2826,11 @@ export function activate(context: vscode.ExtensionContext) {
 
     async function copyInviteLink() {
         if (!current) {
-            vscode.window.showErrorMessage("jamboree: you're not in a jam");
+            showError("jamboree: you're not in a jam");
             return;
         }
         await vscode.env.clipboard.writeText(inviteLink(current.inviteCode));
-        vscode.window.showInformationMessage(`jamboree: copied the invite link for "${current.name}"`);
+        showInfo(`jamboree: copied the invite link for "${current.name}"`);
     }
 
     async function joinFromLink(code: string) {
@@ -2809,30 +2838,30 @@ export function activate(context: vscode.ExtensionContext) {
         try {
             res = await api("GET", `/invites/${encodeURIComponent(code)}`);
         } catch {
-            vscode.window.showErrorMessage(`jamboree: couldn't reach the server at ${serverUrl()} to open that invite`);
+            showError(`jamboree: couldn't reach the server at ${serverUrl()} to open that invite`);
             return;
         }
         if (res.status === 404) {
-            vscode.window.showErrorMessage(`jamboree: that invite link doesn't work. No jam has the code "${code}".`);
+            showError(`jamboree: that invite link doesn't work. No jam has the code "${code}".`);
             return;
         }
         if (res.status === 429) {
-            vscode.window.showErrorMessage("jamboree: too many join attempts. Wait a few minutes and try again.");
+            showError("jamboree: too many join attempts. Wait a few minutes and try again.");
             return;
         }
         if (!res.ok) {
-            vscode.window.showErrorMessage(`jamboree: couldn't open that invite (server said ${res.status})`);
+            showError(`jamboree: couldn't open that invite (server said ${res.status})`);
             return;
         }
         const jam = await res.json() as { jamId: string; name: string; inviteCode: string };
 
         if (current?.jamId === jam.jamId) {
             await vscode.commands.executeCommand(`${SidebarProvider.viewId}.focus`);
-            vscode.window.showInformationMessage(`jamboree: you're already in "${jam.name}"`);
+            showInfo(`jamboree: you're already in "${jam.name}"`);
             return;
         }
         if (current) {
-            const ok = await vscode.window.showWarningMessage(
+            const ok = await showWarning(
                 `You're in "${current.name}". Switch to "${jam.name}"?`,
                 { modal: true, detail: `"${current.name}" keeps its folder, and you can get back to it from Your jams.` },
                 "Switch",
@@ -2841,7 +2870,7 @@ export function activate(context: vscode.ExtensionContext) {
         }
 
         const result = await joinByCode(jam.inviteCode, true);
-        if (result.error) vscode.window.showErrorMessage(`jamboree: ${result.error}`);
+        if (result.error) showError(`jamboree: ${result.error}`);
     }
 
     async function openJam(jamId: string) {
@@ -2852,7 +2881,7 @@ export function activate(context: vscode.ExtensionContext) {
         if (myJams === null) await refreshJams();
         const jam = myJams?.find((j) => j.jamId === jamId);
         if (!jam) {
-            vscode.window.showErrorMessage("jamboree: that jam isn't in your list anymore");
+            showError("jamboree: that jam isn't in your list anymore");
             return;
         }
         const binding: JamBinding = { jamId: jam.jamId, name: jam.name, inviteCode: jam.inviteCode };
@@ -2867,7 +2896,7 @@ export function activate(context: vscode.ExtensionContext) {
         const target = await chooseJamFolder(jam.name, "join");
         if (!target) return;
         if (current && folder && pathKey(target.uri.fsPath) === pathKey(folder.uri.fsPath)) {
-            vscode.window.showErrorMessage(`jamboree: that folder is already syncing "${current.name}". Pick a different one.`);
+            showError(`jamboree: that folder is already syncing "${current.name}". Pick a different one.`);
             return;
         }
         if (!target.isNew && !await confirmFolderShare(target.uri, folderLabel(target.uri), jam.name)) return;
@@ -2892,7 +2921,7 @@ export function activate(context: vscode.ExtensionContext) {
     async function signInWithGitHub() {
         if (signingIn) return;
         if (identity?.github) {
-            vscode.window.showInformationMessage(`jamboree: you're already signed in as @${identity.github}`);
+            showInfo(`jamboree: you're already signed in as @${identity.github}`);
             return;
         }
 
@@ -2912,18 +2941,18 @@ export function activate(context: vscode.ExtensionContext) {
                 error?: string;
             };
             if (!res.ok || !body.user) {
-                vscode.window.showErrorMessage(`jamboree: couldn't sign in with GitHub (${body.error ?? `server said ${res.status}`})`);
+                showError(`jamboree: couldn't sign in with GitHub (${body.error ?? `server said ${res.status}`})`);
                 return;
             }
             const me = await getIdentity();
             identity = { ...me, userId: body.user.id, name: body.user.name, color: body.user.color, avatar: body.user.avatar, picture: body.user.picture ?? null, github: body.user.github };
             changed();
             void refreshJams();
-            vscode.window.showInformationMessage(body.merged
+            showInfo(body.merged
                 ? `jamboree: signed in as @${body.user.github}. Your jams from your other computer are here now.`
                 : `jamboree: signed in as @${body.user.github}. Your profile and jams now follow you to any computer.`);
         } catch {
-            vscode.window.showErrorMessage(`jamboree: couldn't reach the server at ${serverUrl()}`);
+            showError(`jamboree: couldn't reach the server at ${serverUrl()}`);
         } finally {
             signingIn = false;
         }
@@ -2931,7 +2960,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     async function signOut() {
         if (!identity?.github) return;
-        const ok = await vscode.window.showWarningMessage(
+        const ok = await showWarning(
             `Sign out of @${identity.github}?`,
             { modal: true, detail: "This computer becomes a new guest and leaves the current jam. Your jams stay on your GitHub account; sign in again to get them back." },
             "Sign Out",
@@ -2948,9 +2977,9 @@ export function activate(context: vscode.ExtensionContext) {
 
         try {
             await getIdentity();
-            vscode.window.showInformationMessage("jamboree: signed out. You're a new guest on this computer.");
+            showInfo("jamboree: signed out. You're a new guest on this computer.");
         } catch {
-            vscode.window.showErrorMessage(`jamboree: signed out, but couldn't reach the server at ${serverUrl()} to make a new guest`);
+            showError(`jamboree: signed out, but couldn't reach the server at ${serverUrl()} to make a new guest`);
         }
     }
 
@@ -2997,19 +3026,19 @@ export function activate(context: vscode.ExtensionContext) {
 
         vscode.commands.registerCommand("jamboree.joinJam", async () => {
             if (current) {
-                vscode.window.showErrorMessage(`jamboree: you're already in "${current.name}". Leave it first.`);
+                showError(`jamboree: you're already in "${current.name}". Leave it first.`);
                 return;
             }
             const code = await vscode.window.showInputBox({ prompt: "Paste the invite code", placeHolder: "k7q2-x9mf" });
             if (!code) return;
             const result = await joinByCode(code);
-            if (result.error) vscode.window.showErrorMessage(`jamboree: ${result.error}`);
+            if (result.error) showError(`jamboree: ${result.error}`);
         }),
 
         vscode.commands.registerCommand("jamboree.openJam", async () => {
             await refreshJams();
             if (!myJams?.length) {
-                vscode.window.showInformationMessage("jamboree: you haven't created or joined any jams yet");
+                showInfo("jamboree: you haven't created or joined any jams yet");
                 return;
             }
             const pick = await vscode.window.showQuickPick(
@@ -3038,12 +3067,12 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.window.registerUriHandler({
             handleUri(uri: vscode.Uri) {
                 if (uri.path.replace(/\/+$/, "") !== "/join") {
-                    vscode.window.showErrorMessage("jamboree: that link isn't a Jamboree invite");
+                    showError("jamboree: that link isn't a Jamboree invite");
                     return;
                 }
                 const code = new URLSearchParams(uri.query).get("code")?.trim();
                 if (!code) {
-                    vscode.window.showErrorMessage("jamboree: that invite link is missing its code");
+                    showError("jamboree: that invite link is missing its code");
                     return;
                 }
                 void joinFromLink(code);
@@ -3060,7 +3089,7 @@ export function activate(context: vscode.ExtensionContext) {
 
         vscode.workspace.onDidChangeConfiguration((e) => {
             if (!e.affectsConfiguration("jamboree.serverUrl")) return;
-            vscode.window.showInformationMessage("jamboree: reload the window to use the new server.", "Reload")
+            showInfo("jamboree: reload the window to use the new server.", "Reload")
                 .then((pick) => { if (pick) vscode.commands.executeCommand("workbench.action.reloadWindow"); });
         }),
 
@@ -3074,7 +3103,7 @@ export function activate(context: vscode.ExtensionContext) {
     changed();
 
     getIdentity().catch(() => {
-        vscode.window.showErrorMessage(`jamboree: couldn't reach the server at ${serverUrl()}`, "Try Again")
+        showError(`jamboree: couldn't reach the server at ${serverUrl()}`, "Try Again")
             .then((pick) => { if (pick) void reconnect(); });
     });
 

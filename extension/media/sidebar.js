@@ -208,6 +208,7 @@
 
     function renderInJam() {
         const jam = state.jam;
+        const isOwner = state.myRole === "owner";
         let status;
         if (state.connection === "connected") {
             status = `<span class="dot dot-on" aria-hidden="true"></span><span>In this jam for <span id="session-time">${formatDuration(Date.now() - (state.connectedAt || Date.now()))}</span></span>`;
@@ -230,7 +231,7 @@
                 ${avatar(u, "sm")}
                 <span class="person-name">${esc(u.name)}</span>
                 <span class="person-about muted small">${esc(about)}</span>
-                ${state.isOwner && u.id !== state.me?.id ? `<button class="btn-link small person-manage" data-action="manageMembers" data-user="${esc(u.id)}" aria-label="Manage ${esc(u.name)}">Manage</button>` : ""}
+                ${isOwner && u.id !== state.me?.id ? `<button class="btn-link small person-manage" data-action="manageMembers" data-user="${esc(u.id)}" aria-label="Manage ${esc(u.name)}">Manage</button>` : ""}
             </li>`;
         };
         const people = [
@@ -245,6 +246,7 @@
                 ${online.length ? `<div class="stack" aria-label="${online.length} online">${stack}${extra}</div>` : ""}
             </div>
             <p class="status small">${status}</p>
+            ${state.myRole === "viewer" ? `<p class="muted small">You're a viewer, so files here are read-only.</p>` : ""}
             ${state.connection === "disconnected" ? `<button class="btn" data-action="reconnect">Reconnect</button>` : ""}
         </section>
 
@@ -262,8 +264,8 @@
                 <code class="code">${esc(jam.inviteCode)}</code>
                 <button class="btn btn-secondary" data-action="copyInviteCode">Copy code</button>
             </div>
-            <p class="muted small">Anyone with the link or code can join and edit.</p>`}
-            ${state.isOwner ? `
+            <p class="muted small">Anyone with the link or code can join and ${jam.defaultRole === "viewer" ? "look, but not edit" : "edit"}.${isOwner ? ` <button class="btn-link small" data-action="chooseDefaultRole">Change</button>` : ""}</p>`}
+            ${isOwner ? `
             <div class="row">
                 <button class="btn-link small" data-action="toggleLock">${jam.locked ? "Unlock jam" : "Lock jam"}</button>
                 <button class="btn-link small" data-action="newInviteCode">New invite code</button>

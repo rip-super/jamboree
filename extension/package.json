@@ -59,6 +59,11 @@
                 "category": "Jamboree"
             },
             {
+                "command": "jamboree.chooseDefaultRole",
+                "title": "Choose Role for New People",
+                "category": "Jamboree"
+            },
+            {
                 "command": "jamboree.copyInviteLink",
                 "title": "Copy Invite Link",
                 "category": "Jamboree"
@@ -162,6 +167,10 @@
                 },
                 {
                     "command": "jamboree.newInviteCode",
+                    "when": "jamboree.inJam && jamboree.isOwner"
+                },
+                {
+                    "command": "jamboree.chooseDefaultRole",
                     "when": "jamboree.inJam && jamboree.isOwner"
                 },
                 {

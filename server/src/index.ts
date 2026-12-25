@@ -83,6 +83,9 @@ db.exec(`
 if (!(db.prepare("PRAGMA table_info(jams)").all() as { name: string }[]).some((col) => col.name === "locked")) {
     db.exec("ALTER TABLE jams ADD COLUMN locked INTEGER NOT NULL DEFAULT 0");
 }
+if (!(db.prepare("PRAGMA table_info(jams)").all() as { name: string }[]).some((col) => col.name === "default_role")) {
+    db.exec("ALTER TABLE jams ADD COLUMN default_role TEXT NOT NULL DEFAULT 'editor'");
+}
 
 db.exec(`
     CREATE TABLE IF NOT EXISTS members (
@@ -413,7 +416,7 @@ const setUserPicture = db.transaction((userId: string, picture: Picture | null) 
     if (old !== hash) dropPictureIfUnused(old);
 });
 
-const ROLE_RANK: Record<string, number> = { editor: 1, owner: 2 };
+const GIVEN_ROLES = new Set<unknown>(["editor", "viewer"]);
 const membershipsOf = db.prepare("SELECT jam_id, role, joined_at FROM members WHERE user_id = ?");
 const memberCount = db.prepare("SELECT COUNT(*) as n FROM members WHERE jam_id = ?");
 const ownedJamCount = db.prepare("SELECT COUNT(*) as n FROM jams WHERE owner_id = ?");
@@ -441,7 +444,7 @@ const mergeUsers = db.transaction((fromId: string, intoId: string) => {
     for (const m of membershipsOf.all(fromId) as { jam_id: string; role: string; joined_at: number }[]) {
         const existing = membershipOf.get(m.jam_id, intoId) as { role: string } | undefined;
         if (!existing) insertMember.run(m.jam_id, intoId, m.role, m.joined_at);
-        else if ((ROLE_RANK[m.role] ?? 0) > (ROLE_RANK[existing.role] ?? 0)) setRole.run(m.role, m.jam_id, intoId);
+        else if (m.role === "owner") setRole.run(m.role, m.jam_id, intoId);
     }
     db.prepare("DELETE FROM members WHERE user_id = ?").run(fromId);
     db.prepare("UPDATE jams SET owner_id = ? WHERE owner_id = ?").run(intoId, fromId);
@@ -473,12 +476,12 @@ function unusedInviteCode(): string {
     return code;
 }
 
-interface Jam { id: string; name: string; invite_code: string; locked: number };
+interface Jam { id: string; name: string; invite_code: string; locked: number; default_role: string };
 
 const insertJam = db.prepare("INSERT INTO jams (id, name, owner_id, invite_code, created_at) VALUES (?, ?, ?, ?, ?)");
-const getJamById = db.prepare("SELECT id, name, invite_code, locked FROM jams WHERE id = ?");
-const getJamByCode = db.prepare("SELECT id, name, invite_code, locked FROM jams WHERE invite_code = ?");
-const setLocked = db.prepare("UPDATE jams SET locked = ? WHERE id = ?");
+const getJamById = db.prepare("SELECT id, name, invite_code, locked, default_role FROM jams WHERE id = ?");
+const getJamByCode = db.prepare("SELECT id, name, invite_code, locked, default_role FROM jams WHERE invite_code = ?");
+const updateJam = db.prepare("UPDATE jams SET locked = ?, default_role = ? WHERE id = ?");
 const setInviteCode = db.prepare("UPDATE jams SET invite_code = ? WHERE id = ?");
 const insertMember = db.prepare("INSERT OR IGNORE INTO members (jam_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)");
 const listMyJams = db.prepare(`
@@ -876,7 +879,7 @@ function broadcastPresence(jamId: string) {
         type: "presence",
         online: onlineUsers(room),
         members: membersOf.all(jamId),
-        jam: { name: jam.name, inviteCode: jam.invite_code, locked: !!jam.locked },
+        jam: { name: jam.name, inviteCode: jam.invite_code, locked: !!jam.locked, defaultRole: jam.default_role },
     });
     for (const p of room.peers) p.send(msg);
 }
@@ -890,12 +893,18 @@ function sendNotMember(ws: WSContext, jamId: string, userId: string) {
     ws.send(JSON.stringify({ type: "error", code: "not_a_member", message: banned ? "you're banned from this jam" : "you're not in this jam", banned }));
 }
 
-function disconnectMember(jamId: string, userId: string) {
+const ROLE_CHANGED = 4002;
+
+function disconnectMember(jamId: string, userId: string, newRole?: string) {
     for (const [ws, jam] of connectionJam) {
         if (jam !== jamId || connectionUser.get(ws)?.id !== userId) continue;
-        sendNotMember(ws, jamId, userId);
         connectionJam.delete(ws);
         rooms.get(jamId)?.peers.delete(ws);
+        if (newRole) {
+            ws.close(ROLE_CHANGED, newRole);
+            continue;
+        }
+        sendNotMember(ws, jamId, userId);
         ws.close(4001, "removed");
     }
     broadcastPresence(jamId);
@@ -1007,6 +1016,7 @@ app.post("/auth/github", async (c) => {
 
     let finalId = user.id;
     let merged = false;
+    const oldMemberships = membershipsOf.all(user.id) as { jam_id: string; role: string }[];
     if (linkedId === null) {
         const githubPicture = getUserByGithubId.get(gh.id) ? null : await fetchGithubPicture(gh.id);
         const existing = getUserByGithubId.get(gh.id) as { id: string } | undefined;
@@ -1026,7 +1036,13 @@ app.post("/auth/github", async (c) => {
     for (const [conn, u] of connectionUser) {
         if (u.id === user.id || u.id === finalId) connectionUser.set(conn, updated);
     }
-    if (merged) for (const { jam_id } of bansOfUser.all(finalId) as { jam_id: string }[]) disconnectMember(jam_id, finalId);
+    if (merged) {
+        for (const { jam_id } of bansOfUser.all(finalId) as { jam_id: string }[]) disconnectMember(jam_id, finalId);
+        for (const { jam_id, role } of oldMemberships) {
+            const now = membershipOf.get(jam_id, finalId) as { role: string } | undefined;
+            if (now && now.role !== role) disconnectMember(jam_id, finalId, now.role);
+        }
+    }
     broadcastProfile(finalId);
 
     return c.json({ user: updated, merged });
@@ -1173,7 +1189,7 @@ app.post("/jams/join", async (c) => {
         if (jam.locked) return c.json({ error: "that jam is locked, ask the owner to unlock it" }, 403);
         if ((memberCount.get(jam.id) as { n: number }).n >= MAX_MEMBERS) return c.json({ error: "that jam is full" }, 403);
     }
-    insertMember.run(jam.id, user.id, "editor", Date.now());
+    insertMember.run(jam.id, user.id, jam.default_role, Date.now());
     broadcastPresence(jam.id);
     return c.json({ jamId: jam.id, name: jam.name, inviteCode: jam.invite_code });
 });
@@ -1212,6 +1228,22 @@ app.delete("/jams/:id/members/:userId", ownerOnly, (c) => {
     return c.json({ ok: true });
 });
 
+app.patch("/jams/:id/members/:userId", ownerOnly, async (c) => {
+    const jamId = c.req.param("id");
+    const userId = c.req.param("userId");
+    const body = await c.req.json().catch(() => null) ?? {};
+    if (!GIVEN_ROLES.has(body.role)) return c.json({ error: "role must be editor or viewer" }, 400);
+    const member = membershipOf.get(jamId, userId) as { role: string } | undefined;
+    if (!member) return c.json({ error: "they're not in this jam" }, 404);
+    if (member.role === "owner") return c.json({ error: "you can't change the owner's role" }, 403);
+
+    if (member.role !== body.role) {
+        setRole.run(body.role, jamId, userId);
+        disconnectMember(jamId, userId, body.role);
+    }
+    return c.json({ ok: true });
+});
+
 app.get("/jams/:id/bans", ownerOnly, (c) => c.json(bansOfJam.all(c.req.param("id"))));
 
 app.delete("/jams/:id/bans/:userId", ownerOnly, (c) => {
@@ -1222,9 +1254,12 @@ app.delete("/jams/:id/bans/:userId", ownerOnly, (c) => {
 app.patch("/jams/:id", ownerOnly, async (c) => {
     const jamId = c.req.param("id");
     const body = await c.req.json().catch(() => null) ?? {};
-    if (typeof body.locked !== "boolean") return c.json({ error: "locked must be true or false" }, 400);
+    const jam = getJamById.get(jamId) as Jam;
+    const { locked = !!jam.locked, defaultRole = jam.default_role } = body;
+    if (typeof locked !== "boolean") return c.json({ error: "locked must be true or false" }, 400);
+    if (!GIVEN_ROLES.has(defaultRole)) return c.json({ error: "defaultRole must be editor or viewer" }, 400);
 
-    setLocked.run(Number(body.locked), jamId);
+    updateJam.run(Number(locked), defaultRole, jamId);
     broadcastPresence(jamId);
     return c.json({ ok: true });
 });
@@ -1260,6 +1295,13 @@ app.get("/jams/:id/files/:fileId/replay", (c) => {
 });
 
 const SHA256 = /^[0-9a-f]{64}$/;
+
+function whyCantEdit(jamId: string, userId: string): { error: string; status: 403 | 404 } | null {
+    const member = membershipOf.get(jamId, userId) as { role: string } | undefined;
+    if (!member) return { error: "no such jam", status: 404 };
+    return member.role === "viewer" ? { error: "viewers can't change files", status: 403 } : null;
+}
+
 const getBlob = db.prepare("SELECT data, gzip FROM blobs WHERE hash = ?");
 
 app.put("/jams/:id/files/:fileId/snapshot", async (c) => {
@@ -1267,7 +1309,8 @@ app.put("/jams/:id/files/:fileId/snapshot", async (c) => {
     if (!user) return c.json({ error: "invalid token" }, 401);
     const jamId = c.req.param("id");
     const fileId = c.req.param("fileId");
-    if (!membershipOf.get(jamId, user.id)) return c.json({ error: "no such jam" }, 404);
+    const refused = whyCantEdit(jamId, user.id);
+    if (refused) return c.json({ error: refused.error }, refused.status);
 
     if (diskIsLow()) return c.json({ error: "the server is almost out of space" }, 503);
 
@@ -1276,7 +1319,8 @@ app.put("/jams/:id/files/:fileId/snapshot", async (c) => {
     if (c.req.header("content-encoding") !== "gzip") return c.json({ error: "snapshots must be uploaded gzipped" }, 415);
 
     const gzipped = Buffer.from(await c.req.arrayBuffer());
-    if (!membershipOf.get(jamId, user.id)) return c.json({ error: "no such jam" }, 404);
+    const refusedSince = whyCantEdit(jamId, user.id);
+    if (refusedSince) return c.json({ error: refusedSince.error }, refusedSince.status);
     let content: Buffer;
     try {
         content = gunzipSync(gzipped, { maxOutputLength: MAX_UPLOAD_BYTES });
@@ -1385,7 +1429,8 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
             sendError(ws, "no_such_jam", "that jam doesn't exist");
             return;
         }
-        if (!membershipOf.get(jam.id, me.id)) {
+        const member = membershipOf.get(jam.id, me.id) as { role: string } | undefined;
+        if (!member) {
             sendNotMember(ws, jam.id, me.id);
             return;
         }
@@ -1397,9 +1442,9 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
         room.peers.add(ws);
         connectionJam.set(ws, jam.id);
 
-        ws.send(JSON.stringify({ type: "session", clientId: allocateClientId(jam.id, room, me.id) }));
+        ws.send(JSON.stringify({ type: "session", clientId: allocateClientId(jam.id, room, me.id), role: member.role }));
         ws.send(JSON.stringify({ type: "tree", update: Buffer.from(Y.encodeStateAsUpdate(room.tree)).toString("base64") }));
-        const have: Record<string, string> = msg.have && typeof msg.have === "object" ? msg.have : {};
+        const have: Record<string, string> = member.role !== "viewer" && msg.have && typeof msg.have === "object" ? msg.have : {};
         let sent = 0;
         for (const [id, file] of room.live) {
             const state = currentState(file);
@@ -1425,6 +1470,14 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
     if (!jamId || !me) return;
     const room = rooms.get(jamId);
     if (!room) return;
+
+    if (msg.type === "tree" || msg.type === "update") {
+        const refused = whyCantEdit(jamId, me.id);
+        if (refused) {
+            sendError(ws, "read_only", refused.error);
+            return;
+        }
+    }
 
     if (msg.type === "tree") {
         if (typeof msg.update !== "string") {

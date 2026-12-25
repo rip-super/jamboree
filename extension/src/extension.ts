@@ -39,6 +39,7 @@ const gzipAsync = promisify(gzip);
 const HEARTBEAT_MS = 30_000;
 
 const PROTOCOL_VERSION = 4;
+const ROLE_CHANGED = 4002;
 
 const IGNORE = ["node_modules", ".git", ".vscode", ".jamboree"];
 const EXCLUDE = `**/{${IGNORE.join(",")}}/**`;
@@ -227,6 +228,7 @@ interface JamBinding {
     name: string;
     inviteCode: string;
     locked?: boolean;
+    defaultRole?: string;
 }
 
 interface OnlineUser {
@@ -454,6 +456,45 @@ async function removeEmptySettingsFile(folder: vscode.WorkspaceFolder) {
     } catch { }
 }
 
+const READ_ONLY_KEY = "jamboree.readOnly";
+interface ReadOnlyBackup { createdFile: boolean; include?: object; exclude?: object }
+
+let readOnlyWork: Promise<void> = Promise.resolve();
+function setReadOnly(context: vscode.ExtensionContext, folder: vscode.WorkspaceFolder, on: boolean): Promise<void> {
+    readOnlyWork = readOnlyWork.then(() => writeReadOnly(context, folder, on)).catch(() => { });
+    return readOnlyWork;
+}
+
+async function writeReadOnly(context: vscode.ExtensionContext, folder: vscode.WorkspaceFolder, on: boolean) {
+    const all = { ...context.globalState.get<Record<string, ReadOnlyBackup>>(READ_ONLY_KEY, {}) };
+    const id = pathKey(folder.uri.fsPath);
+    const backup = all[id];
+    if (on === !!backup) return;
+
+    const config = vscode.workspace.getConfiguration("files", folder.uri);
+    const write = (key: string, value: object | undefined) => config.update(key, value, vscode.ConfigurationTarget.Workspace);
+    if (on) {
+        const include = config.inspect<object>("readonlyInclude")?.workspaceValue;
+        const exclude = config.inspect<object>("readonlyExclude")?.workspaceValue;
+        const createdFile = !await pathExists(vscode.Uri.joinPath(folder.uri, ".vscode", "settings.json"));
+        all[id] = { createdFile, include, exclude };
+        await context.globalState.update(READ_ONLY_KEY, all);
+        await write("readonlyExclude", { ...exclude, "**/.vscode/**": true, "**/.env*": true });
+        await write("readonlyInclude", { ...include, "**": true });
+        return;
+    }
+    await write("readonlyInclude", backup.include);
+    await write("readonlyExclude", backup.exclude);
+    if (backup.createdFile) await removeEmptySettingsFile(folder);
+    delete all[id];
+    await context.globalState.update(READ_ONLY_KEY, all);
+}
+
+async function restoreSettings(context: vscode.ExtensionContext, folder: vscode.WorkspaceFolder) {
+    await setReadOnly(context, folder, false);
+    await resumeSaveActions(context, folder);
+}
+
 function sleep(ms: number): Promise<void> {
     return new Promise((done) => setTimeout(done, ms));
 }
@@ -467,6 +508,7 @@ interface SyncHooks {
     onUnauthorized(): void;
     onJamGone(reason: "deleted" | "not_member" | "banned"): void,
     onOutdated(): void;
+    onRoleChanged(role: string): void;
     onConnection(state: Connection): void;
     onPresence(online: OnlineUser[], members: Member[], jam?: Omit<JamBinding, "jamId">): void;
 }
@@ -496,6 +538,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     const decoder = new TextDecoder();
     let stopped = false;
     let reconciled = false;
+    let readOnly = false;
     let clientId: number | null = null;
 
     type Catchup = { hash: string, bytes?: Uint8Array; rawUpdate?: Uint8Array; serverSv?: Uint8Array }
@@ -891,6 +934,13 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         return true;
     }
 
+    async function keepOwnVersion(path: string, incomingHash?: string) {
+        const local = readOnly ? await readLocal(path) : null;
+        if (!local) return;
+        const hash = hashBytes(local);
+        if (hash !== liveBaseline[path]?.hash && hash !== incomingHash) await saveLostCopy(path, local);
+    }
+
     function forget(id: string) {
         dropFromCache(id);
         dropUndo(id);
@@ -1030,6 +1080,15 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 if (!path || !ydoc) return;
                 const text = ydoc.getText("content").toString();
 
+                if (readOnly) {
+                    const hash = hashBytes(encoder.encode(text));
+                    await keepOwnVersion(path, hash);
+                    touchBaseline(path, { id, hash });
+                    await writeToDisk(path, text);
+                    if (docs.get(id)?.getText("content").toString() === text) return;
+                    continue;
+                }
+
                 const document = openDocument(path);
                 if (!document) {
                     await writeToDisk(path, text);
@@ -1079,7 +1138,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 const path = pathOfId.get(id);
                 if (!path) return;
                 if (suppressDiskWrite.has(id)) return;
-                touchBaseline(path, { id, hash: hashBytes(encoder.encode(ytext.toString())) });
+                if (!readOnly) touchBaseline(path, { id, hash: hashBytes(encoder.encode(ytext.toString())) });
                 if (!txn.local) void syncToEditor(id);
             });
 
@@ -1196,7 +1255,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         }
         forget(old.id);
         await materialize(path, entry);
-        if (!mine || mine.length === 0) return;
+        if (readOnly || !mine || mine.length === 0) return;
         const lost = mine;
         setTimeout(() => {
             if (currentHash(entry) !== hashBytes(lost)) void saveLostCopy(path, lost);
@@ -1207,7 +1266,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         if (entry.kind === "snapshot") return;
         const { ytext } = getDoc(entry.id);
         const text = ytext.toString();
-        touchBaseline(path, { id: entry.id, hash: hashBytes(encoder.encode(text)) });
+        if (!readOnly) touchBaseline(path, { id: entry.id, hash: hashBytes(encoder.encode(text)) });
         await syncToEditor(entry.id);
     }
 
@@ -1233,11 +1292,13 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
 
         queueDiskWork(async () => {
             for (const [from, to, entry] of moves) {
+                await keepOwnVersion(to);
                 if (!await moveOnDisk(from, to)) await materialize(to, entry);
             }
             for (const [path, old, entry] of replaced) await replaceLocal(path, old, entry);
             for (const [path, entry] of created) await materialize(path, entry);
             for (const [path, old] of gone) {
+                await keepOwnVersion(path);
                 forget(old.id);
                 touchBaseline(path, null);
                 await deleteFromDisk(path);
@@ -1281,7 +1342,25 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         return { hash: hashBytes(bytes), bytes, serverSv: Y.encodeStateVector(new Map()) };
     }
 
+    function forgetUnsentEdits() {
+        const mine = myClientIds(context, jam.jamId);
+        mine.delete(tree.clientID);
+        for (const [id, bytes] of [...cache]) {
+            const got = catchup.get(id);
+            const doc = new Y.Doc();
+            Y.applyUpdate(doc, bytes);
+            const serverDs: DeleteRanges = got?.rawUpdate ? Y.decodeUpdate(got.rawUpdate).ds.clients : new Map();
+            const unsent = missingFromServer(doc, got?.serverSv ?? Y.encodeStateVector(new Map()), serverDs, mine);
+            const path = pathOfId.get(id);
+            if (unsent && path) delete liveBaseline[path];
+            doc.destroy();
+            dropFromCache(id);
+        }
+        cachedAtStart.clear();
+    }
+
     async function reconcile() {
+        if (readOnly) forgetUnsentEdits();
         const EMPTY_HASH = hashBytes(new Uint8Array());
         type Remote = Catchup & { entry: TreeEntry };
         const remotes = new Map<string, Remote>();
@@ -1299,6 +1378,8 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         for (const doc of vscode.workspace.textDocuments) {
             if (doc.isDirty && relPath(doc.uri)) await doc.save();
         }
+        if (stopped) return;
+        await setReadOnly(context, folder, readOnly);
 
         const localUris = await vscode.workspace.findFiles(new vscode.RelativePattern(folder, "**/*"), EXCLUDE);
         const localPaths = new Set(localUris.map(relPath).filter((path): path is string => path !== null));
@@ -1334,6 +1415,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
 
         async function saveConflictCopy(path: string, bytes: Uint8Array) {
             conflicts++;
+            if (readOnly) liveBaseline[path] = { id: null, hash: hashBytes(bytes) };
             await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(folder.uri, CONFLICTS_DIR, stamp, path), bytes);
         }
 
@@ -1370,6 +1452,10 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
 
         const adds: [path: string, bytes: Uint8Array][] = [];
         function keepLocalAndUpload(path: string, bytes: Uint8Array, remote?: Remote) {
+            if (readOnly) {
+                delete liveBaseline[path];
+                return;
+            }
             const kind = classify(path, bytes);
             if (!remote || remote.entry.kind !== kind) {
                 adds.push([path, bytes]);
@@ -1397,7 +1483,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             const baselineHash = liveBaseline[path]?.hash;
             const local = localBytes.get(path);
             if (pending.has(path)) {
-                if (local && baselineHash === "") transfers.push(uploadSnapshot(path, entryAt(path)!, local));
+                if (local && baselineHash === "" && !readOnly) transfers.push(uploadSnapshot(path, entryAt(path)!, local));
                 continue;
             }
             const remote = remotes.get(path);
@@ -1415,7 +1501,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             }
             if (hasBaseline && !local && !remote) { delete liveBaseline[path]; continue; }
             if (hasBaseline && !local && remote) {
-                if (remoteHash === baselineHash) removeFromTree(path);
+                if (remoteHash === baselineHash && !readOnly) removeFromTree(path);
                 else acceptRemote(path, remote);
                 continue;
             }
@@ -1428,7 +1514,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             }
             if (localHash === baselineHash && remoteHash === baselineHash) { adoptRemote(path, remote!); continue; }
             if (localHash === baselineHash) { acceptRemote(path, remote!); continue; }
-            if (remoteHash === baselineHash) { keepLocalAndUpload(path, local!, remote); continue; }
+            if (remoteHash === baselineHash && !readOnly) { keepLocalAndUpload(path, local!, remote); continue; }
             if (localHash === remoteHash) { adoptRemote(path, remote!); continue; }
             await saveConflictCopy(path, local!);
             acceptRemote(path, remote!);
@@ -1469,7 +1555,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     }
 
     async function startWatching() {
-        if (stopped) return;
+        if (stopped || readOnly) return;
 
         for (const editor of vscode.window.visibleTextEditors) {
             const path = relPath(editor.document.uri);
@@ -1617,6 +1703,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         }
 
         if (msg.type === "session") {
+            readOnly = msg.role === "viewer";
             if (typeof msg.clientId === "number") {
                 clientId = msg.clientId;
                 tree.clientID = msg.clientId;
@@ -1658,7 +1745,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             const rawUpdate = new Uint8Array(Buffer.from(msg.update, "base64"));
             const scratch = new Y.Doc();
             const cached = cache.get(msg.id);
-            if (cached) Y.applyUpdate(scratch, cached);
+            if (cached && !readOnly) Y.applyUpdate(scratch, cached);
             Y.applyUpdate(scratch, rawUpdate);
             const serverSv = typeof msg.sv === "string" ? new Uint8Array(Buffer.from(msg.sv, "base64")) : undefined;
             const bytes = encoder.encode(scratch.getText("content").toString());
@@ -1690,9 +1777,13 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
 
     ws.addEventListener("error", () => { });
 
-    ws.addEventListener("close", () => {
+    ws.addEventListener("close", (e) => {
         if (stopped) return;
         shutdown();
+        if (e.code === ROLE_CHANGED) {
+            hooks.onRoleChanged(e.reason);
+            return;
+        }
         hooks.onConnection("disconnected");
         if (hooks.quiet) return;
         const message = opened
@@ -1750,6 +1841,7 @@ interface StatusInput {
     connectedAt: number | null;
     online: OnlineUser[];
     myId: string | null;
+    isViewer: boolean;
     serverReachable: boolean;
     now: number;
 }
@@ -1795,7 +1887,7 @@ function statusView(s: StatusInput): StatusView {
     const time = s.connectedAt ? formatDuration(s.now - s.connectedAt) : "<1m";
     const names = s.online.map((u) => (u.id === s.myId ? `${u.name} (you)` : u.name));
     return {
-        text: `$(radio-tower) ${s.jamName} · ${count} online · ${time}`,
+        text: `$(radio-tower) ${s.jamName}${s.isViewer ? " (viewer)" : ""} · ${count} online · ${time}`,
         tooltip: `${s.jamName}\nOnline: ${names.join(", ") || "just you"}\nYou've been in this jam for ${time}`,
         command: "jamboree.sidebar.focus",
         warning: false,
@@ -1858,7 +1950,7 @@ interface SidebarState {
     serverUrl: string;
     folderName: string | null;
     jam: JamBinding | null;
-    isOwner: boolean;
+    myRole: string | undefined;
     connection: Connection;
     connectedAt: number | null;
     online: OnlineUser[];
@@ -1875,6 +1967,7 @@ interface SidebarActions {
     leaveJam(): Promise<void>;
     manageMembers(userId?: string): Promise<void>;
     toggleLock(): Promise<void>;
+    chooseDefaultRole(): Promise<void>;
     newInviteCode(): Promise<void>;
     copyInviteCode(): Promise<void>;
     copyInviteLink(): Promise<void>;
@@ -1895,6 +1988,7 @@ type Incoming =
     | { type: "leaveJam" }
     | { type: "manageMembers"; userId?: string }
     | { type: "toggleLock" }
+    | { type: "chooseDefaultRole" }
     | { type: "newInviteCode" }
     | { type: "copyInviteCode" }
     | { type: "copyInviteLink" }
@@ -1967,6 +2061,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
             case "leaveJam": return this.actions.leaveJam();
             case "manageMembers": return this.actions.manageMembers(msg.userId);
             case "toggleLock": return this.actions.toggleLock();
+            case "chooseDefaultRole": return this.actions.chooseDefaultRole();
             case "newInviteCode": return this.actions.newInviteCode();
             case "copyInviteCode": return this.actions.copyInviteCode();
             case "copyInviteLink": return this.actions.copyInviteLink();
@@ -2064,8 +2159,12 @@ export function activate(context: vscode.ExtensionContext) {
         }
     }
 
+    function myRole(): string | undefined {
+        return current ? members.find((m) => m.id === identity?.userId)?.role : undefined;
+    }
+
     function isOwner(): boolean {
-        return !!current && members.find((m) => m.id === identity?.userId)?.role === "owner";
+        return myRole() === "owner";
     }
 
     function sidebarState(): SidebarState {
@@ -2075,7 +2174,7 @@ export function activate(context: vscode.ExtensionContext) {
             serverUrl: serverUrl(),
             folderName: folder?.name ?? null,
             jam: current,
-            isOwner: isOwner(),
+            myRole: myRole(),
             connection,
             connectedAt,
             online,
@@ -2093,6 +2192,7 @@ export function activate(context: vscode.ExtensionContext) {
         leaveJam: () => leaveJam(),
         manageMembers: (userId) => manageMembers(userId),
         toggleLock: () => toggleLock(),
+        chooseDefaultRole: () => chooseDefaultRole(),
         newInviteCode: () => newInviteCode(),
         copyInviteCode: () => copyInviteCode(),
         copyInviteLink: () => copyInviteLink(),
@@ -2112,6 +2212,7 @@ export function activate(context: vscode.ExtensionContext) {
         connectedAt,
         online,
         myId: identity?.userId ?? null,
+        isViewer: myRole() === "viewer",
         serverReachable,
     }));
 
@@ -2258,7 +2359,7 @@ export function activate(context: vscode.ExtensionContext) {
                 current = null;
                 online = [];
                 void setBinding(f.uri.fsPath, null);
-                void resumeSaveActions(context, f);
+                void restoreSettings(context, f);
                 changed();
                 void refreshJams();
                 vscode.window.showErrorMessage(reason === "deleted"
@@ -2274,6 +2375,14 @@ export function activate(context: vscode.ExtensionContext) {
                 online = [];
                 changed();
                 vscode.window.showErrorMessage("jamboree: the server needs a newer version of Jamboree. Update the extension, then reconnect.");
+            },
+            onRoleChanged: (role) => {
+                if (current !== binding) return;
+                session = null;
+                vscode.window.showInformationMessage(role === "viewer"
+                    ? `jamboree: you're a viewer in "${binding.name}" now, so files here are read-only.`
+                    : `jamboree: you can edit files in "${binding.name}" now. Your own files in this folder get shared too.`);
+                void begin(f, binding, true);
             },
             onConnection: (state) => {
                 if (current !== binding) return;
@@ -2295,7 +2404,7 @@ export function activate(context: vscode.ExtensionContext) {
             },
             onPresence: (users, everyone, jam) => {
                 if (current !== binding) return;
-                if (jam && (jam.name !== binding.name || jam.inviteCode !== binding.inviteCode || jam.locked !== binding.locked)) {
+                if (jam && (Object.keys(jam) as (keyof typeof jam)[]).some((key) => jam[key] !== binding[key])) {
                     Object.assign(binding, jam);
                     void setBinding(f.uri.fsPath, binding);
                 }
@@ -2474,7 +2583,7 @@ export function activate(context: vscode.ExtensionContext) {
         online = [];
         connectedAt = null;
         await setBinding(f.uri.fsPath, null);
-        await resumeSaveActions(context, f);
+        await restoreSettings(context, f);
         changed();
     }
 
@@ -2552,13 +2661,24 @@ export function activate(context: vscode.ExtensionContext) {
         }
 
         const { id, name } = member;
-        const action = await vscode.window.showQuickPick([
-            { label: "$(sign-out) Kick", detail: "Removes them. They can come back with an invite code.", ban: false },
-            { label: "$(circle-slash) Ban", detail: "Removes them, and invite codes won't work for them anymore.", ban: true },
-        ], { title: name });
-        if (!action || !await ownerRequest("DELETE", `/members/${id}${action.ban ? "?ban=1" : ""}`)) return;
+        const otherRole = member.role === "viewer" ? "editor" : "viewer";
+        const action = (await vscode.window.showQuickPick([
+            otherRole === "viewer"
+                ? { label: "$(eye) Make viewer", detail: "They can see everything, but not change files.", does: "role" }
+                : { label: "$(edit) Make editor", detail: "They can change files.", does: "role" },
+            { label: "$(sign-out) Kick", detail: "Removes them. They can come back with an invite code.", does: "kick" },
+            { label: "$(circle-slash) Ban", detail: "Removes them, and invite codes won't work for them anymore.", does: "ban" },
+        ], { title: name }))?.does;
+        if (!action) return;
+        if (action === "role") {
+            if (await ownerRequest("PATCH", `/members/${id}`, { role: otherRole })) {
+                vscode.window.showInformationMessage(`jamboree: ${name} is ${otherRole === "editor" ? "an editor" : "a viewer"} now`);
+            }
+            return;
+        }
+        if (!await ownerRequest("DELETE", `/members/${id}${action === "ban" ? "?ban=1" : ""}`)) return;
 
-        const pick = await vscode.window.showInformationMessage(action.ban
+        const pick = await vscode.window.showInformationMessage(action === "ban"
             ? `jamboree: banned ${name}. They could still come back as a new guest, so you might want a new invite code too.`
             : `jamboree: kicked ${name}. The old invite code still works for them unless you make a new one.`, "New Invite Code");
         if (pick) await newInviteCode();
@@ -2584,6 +2704,16 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.window.showInformationMessage(locked
             ? "jamboree: locked the jam. Nobody new can join until you unlock it."
             : "jamboree: unlocked the jam. Invites work again.");
+    }
+
+    async function chooseDefaultRole() {
+        const pick = await vscode.window.showQuickPick([
+            { label: "$(edit) Editors", description: "can change files", role: "editor" },
+            { label: "$(eye) Viewers", description: "can only look, until you make them an editor", role: "viewer" },
+        ], { title: "New people join as…" });
+        if (pick && await ownerRequest("PATCH", "", { defaultRole: pick.role })) {
+            vscode.window.showInformationMessage(`jamboree: new people join as ${pick.role}s now`);
+        }
     }
 
     async function newInviteCode() {
@@ -2847,6 +2977,7 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.commands.registerCommand("jamboree.lockJam", toggleLock),
         vscode.commands.registerCommand("jamboree.unlockJam", toggleLock),
         vscode.commands.registerCommand("jamboree.newInviteCode", newInviteCode),
+        vscode.commands.registerCommand("jamboree.chooseDefaultRole", chooseDefaultRole),
         vscode.commands.registerCommand("jamboree.copyInviteCode", copyInviteCode),
         vscode.commands.registerCommand("jamboree.copyInviteLink", copyInviteLink),
 
@@ -2904,7 +3035,7 @@ export function activate(context: vscode.ExtensionContext) {
     if (folder) {
         const saved = getBindings()[pathKey(folder.uri.fsPath)];
         if (saved) void begin(folder, saved);
-        else void resumeSaveActions(context, folder);
+        else void restoreSettings(context, folder);
     }
 }
 

@@ -521,6 +521,36 @@ function showWarning(message: string, first?: vscode.MessageOptions | string, ..
     return vscode.window.showWarningMessage(withoutLinks(message), first ?? {}, ...buttons);
 }
 
+interface FriendCursor { client: number; userId: string; file: string; anchor?: string; head?: string; movedAt: number };
+interface CursorMarks {
+    look: string;
+    caret: vscode.TextEditorDecorationType;
+    selection: vscode.TextEditorDecorationType;
+    label: vscode.TextEditorDecorationType;
+    labelBelow: vscode.TextEditorDecorationType;
+    movedAt: number;
+    labelUntil: number;
+    labelTimer?: NodeJS.Timeout;
+}
+
+const CURSOR_SEND_MS = 100;
+const CURSOR_DRAW_MS = 30;
+const CURSOR_LABEL_MS = 2000;
+
+function cursorMarks(name: string, color: string) {
+    const overlay = (contentText: string, css: string) => vscode.window.createTextEditorDecorationType({
+        before: { contentText, textDecoration: `none; position: absolute; pointer-events: none; ${css}` },
+    });
+    const text = name.replace(/\s+/g, " ");
+    const label = `z-index: 10; padding: 0 4px; font-size: 11px; line-height: 16px; white-space: pre; color: #1e1e1e; background: ${color};`;
+    return {
+        caret: overlay("", `z-index: 5; width: 2px; height: 100%; margin-left: -1px; background: ${color};`),
+        selection: vscode.window.createTextEditorDecorationType({ backgroundColor: `${color}40` }),
+        label: overlay(text, `${label} transform: translateY(-100%); border-radius: 3px 3px 3px 0;`),
+        labelBelow: overlay(text, `${label} top: 100%; border-radius: 0 3px 3px 3px;`),
+    };
+}
+
 function sleep(ms: number): Promise<void> {
     return new Promise((done) => setTimeout(done, ms));
 }
@@ -537,6 +567,7 @@ interface SyncHooks {
     onRoleChanged(role: string): void;
     onConnection(state: Connection): void;
     onPresence(online: OnlineUser[], members: Member[], jam?: Omit<JamBinding, "jamId">): void;
+    onFiles(files: Record<string, string>): void;
 }
 
 // #endregion
@@ -678,6 +709,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             if (isTreeEntry(entry) && !pathOfId.has(entry.id)) pathOfId.set(entry.id, path);
         }
         if (txn.origin === "remote" && reconciled) void applyRemoteTree(new Map(event.changes.keys), before);
+        drawFriendsSoon();
     });
 
     async function readLocal(path: string): Promise<Uint8Array | null> {
@@ -1140,8 +1172,142 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             syncing.delete(id);
             mirrors.get(id)?.destroy();
             mirrors.delete(id);
+            drawFriendsSoon();
         }
     }
+
+    let friends: FriendCursor[] = [];
+    let people = new Map<string, OnlineUser>();
+    let filesShown = "[]";
+    const marksOf = new Map<number, CursorMarks>();
+    let drawTimer: NodeJS.Timeout | undefined;
+
+    function dropMarks(client: number) {
+        const marks = marksOf.get(client);
+        if (!marks) return;
+        clearTimeout(marks.labelTimer);
+        for (const type of [marks.caret, marks.selection, marks.label, marks.labelBelow]) type.dispose();
+        marksOf.delete(client);
+    }
+
+    function marksFor(friend: FriendCursor, person: OnlineUser): CursorMarks {
+        const color = /^#[0-9a-f]{6}$/i.test(person.color) ? person.color : COLORS[0];
+        const look = `${color} ${person.name}`;
+        let marks = marksOf.get(friend.client);
+        if (marks?.look !== look) {
+            dropMarks(friend.client);
+            marks = { look, ...cursorMarks(person.name, color), movedAt: 0, labelUntil: 0 };
+            marksOf.set(friend.client, marks);
+        }
+        if (marks.movedAt !== friend.movedAt) {
+            marks.movedAt = friend.movedAt;
+            marks.labelUntil = Date.now() + CURSOR_LABEL_MS;
+            clearTimeout(marks.labelTimer);
+            marks.labelTimer = setTimeout(drawFriendsSoon, CURSOR_LABEL_MS);
+        }
+        return marks;
+    }
+
+    function offsetOf(file: string, position: string | undefined): number | null {
+        const ydoc = docs.get(file);
+        if (!ydoc || !position) return null;
+        try {
+            const relative = Y.decodeRelativePosition(new Uint8Array(Buffer.from(position, "base64")));
+            const absolute = Y.createAbsolutePositionFromRelativePosition(relative, ydoc);
+            return absolute?.type === ydoc.getText("content") ? absolute.index : null;
+        } catch {
+            return null;
+        }
+    }
+
+    function showFriendFiles() {
+        const files: Record<string, string> = {};
+        for (const friend of [...friends].sort((a, b) => a.movedAt - b.movedAt)) {
+            const path = pathOfId.get(friend.file);
+            if (path) files[friend.userId] = path;
+        }
+        const now = JSON.stringify(Object.entries(files).sort());
+        if (now === filesShown) return;
+        filesShown = now;
+        hooks.onFiles(files);
+    }
+
+    function drawFriend(friend: FriendCursor, marks: CursorMarks) {
+        const path = pathOfId.get(friend.file);
+        const anchor = offsetOf(friend.file, friend.anchor);
+        const head = offsetOf(friend.file, friend.head);
+        for (const editor of vscode.window.visibleTextEditors) {
+            const caret: vscode.Range[] = [];
+            const selection: vscode.Range[] = [];
+            if (path && anchor !== null && head !== null && relPath(editor.document.uri) === path) {
+                const at = editor.document.positionAt(head);
+                caret.push(new vscode.Range(at, at));
+                if (anchor !== head) selection.push(new vscode.Range(editor.document.positionAt(anchor), at));
+            }
+            const label = Date.now() < marks.labelUntil ? caret : [];
+            const onFirstLine = caret[0]?.start.line === 0;
+            editor.setDecorations(marks.caret, caret);
+            editor.setDecorations(marks.selection, selection);
+            editor.setDecorations(marks.label, onFirstLine ? [] : label);
+            editor.setDecorations(marks.labelBelow, onFirstLine ? label : []);
+        }
+    }
+
+    function drawFriendsSoon() {
+        if (stopped) return;
+        drawTimer ??= setTimeout(() => {
+            drawTimer = undefined;
+            if (stopped) return;
+            showFriendFiles();
+            const clients = new Set(friends.map((friend) => friend.client));
+            for (const client of [...marksOf.keys()]) if (!clients.has(client)) dropMarks(client);
+            for (const friend of friends) {
+                const person = people.get(friend.userId);
+                if (person && (readOnly || !syncing.has(friend.file))) drawFriend(friend, marksFor(friend, person));
+            }
+        }, CURSOR_DRAW_MS);
+    }
+
+    function myCursor(): { file: string | null; anchor?: string; head?: string } {
+        const editor = vscode.window.activeTextEditor;
+        const path = editor ? relPath(editor.document.uri) : null;
+        const file = path ? entryAt(path)?.id : undefined;
+        if (!editor || !file) return { file: null };
+        const ytext = (mirrors.get(file) ?? docs.get(file))?.getText("content");
+        if (!ytext) return { file };
+        const locate = (position: vscode.Position) => {
+            const offset = Math.min(editor.document.offsetAt(position), ytext.length);
+            return Buffer.from(Y.encodeRelativePosition(Y.createRelativePositionFromTypeIndex(ytext, offset))).toString("base64");
+        };
+        return { file, anchor: locate(editor.selection.anchor), head: locate(editor.selection.active) };
+    }
+
+    let cursorTimer: NodeJS.Timeout | undefined;
+    let lastCursor = "";
+    let iMoved = false;
+    function sendCursorSoon(moved = false) {
+        if (stopped || !reconciled) return;
+        iMoved ||= moved;
+        cursorTimer ??= setTimeout(() => {
+            cursorTimer = undefined;
+            const cursor = myCursor();
+            const now = JSON.stringify(cursor);
+            if (now === lastCursor && !iMoved) return;
+            iMoved = false;
+            lastCursor = now;
+            send({ type: "cursor", ...cursor });
+        }, CURSOR_SEND_MS);
+    }
+
+    disposables.push(
+        vscode.window.onDidChangeTextEditorSelection((e) => {
+            if (e.textEditor === vscode.window.activeTextEditor) sendCursorSoon(e.kind !== undefined);
+        }),
+        vscode.window.onDidChangeActiveTextEditor(() => sendCursorSoon()),
+        vscode.window.onDidChangeVisibleTextEditors(drawFriendsSoon),
+        vscode.workspace.onDidChangeTextDocument((e) => { if (relPath(e.document.uri)) drawFriendsSoon(); }),
+        { dispose: () => { for (const client of [...marksOf.keys()]) dropMarks(client); } },
+    );
 
     function getDoc(id: string, seedContent?: string, skipRequestState = false): { ydoc: Y.Doc; ytext: Y.Text } {
         let ydoc = docs.get(id);
@@ -1764,6 +1930,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                     try {
                         await reconcile();
                         await startWatching();
+                        sendCursorSoon();
                     } catch (err) {
                         console.error("jamboree: couldn't finish syncing", err);
                         showError(`jamboree: something went wrong while syncing "${jam.name}", so changes aren't syncing. Reload the window to try again. (${err})`);
@@ -1784,7 +1951,16 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         }
 
         if (msg.type === "presence") {
-            hooks.onPresence(msg.online, msg.members ?? msg.online, msg.jam);
+            const everyone: Member[] = msg.members ?? msg.online;
+            people = new Map(everyone.map((person) => [person.id, person]));
+            hooks.onPresence(msg.online, everyone, msg.jam);
+            drawFriendsSoon();
+            return;
+        }
+
+        if (msg.type === "cursors") {
+            friends = msg.cursors.filter((friend: FriendCursor) => friend.client !== clientId);
+            drawFriendsSoon();
             return;
         }
 
@@ -1869,6 +2045,9 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         if (stopped) return;
         stopped = true;
         clearInterval(heartbeat);
+        clearTimeout(drawTimer);
+        clearTimeout(cursorTimer);
+        hooks.onFiles({});
         for (const timer of saveTimers.values()) clearTimeout(timer);
         for (const timer of renaming.values()) clearTimeout(timer);
         for (const timer of settling.values()) clearTimeout(timer);
@@ -2026,6 +2205,7 @@ interface SidebarState {
     connectedAt: number | null;
     online: OnlineUser[];
     members: Member[];
+    files: Record<string, string>;
     myJams: MyJam[] | null;
     pictures: Record<string, string>;
     colors: string[];
@@ -2100,6 +2280,10 @@ class SidebarProvider implements vscode.WebviewViewProvider {
 
     update() {
         void this.view?.webview.postMessage({ type: "state", state: this.getState() });
+    }
+
+    showFiles(files: Record<string, string>) {
+        void this.view?.webview.postMessage({ type: "files", files });
     }
 
     get visible(): boolean {
@@ -2196,6 +2380,8 @@ export function activate(context: vscode.ExtensionContext) {
     let connectedAt: number | null = null;
     let online: OnlineUser[] = [];
     let members: Member[] = [];
+    let files: Record<string, string> = {};
+    const filesChanged = new vscode.EventEmitter<undefined>();
     let leaving = false;
     let myJams: MyJam[] | null = null;
     let pendingAnnounce: "joined" | "created" | null = null;
@@ -2256,6 +2442,7 @@ export function activate(context: vscode.ExtensionContext) {
             connectedAt,
             online,
             members,
+            files,
             myJams,
             pictures: picturesFor([identity?.picture, ...members.map((u) => u.picture)]),
             colors: COLORS,
@@ -2294,6 +2481,14 @@ export function activate(context: vscode.ExtensionContext) {
         isViewer: myRole() === "viewer",
         serverReachable,
     }));
+
+    function whoIsIn(uri: vscode.Uri): vscode.FileDecoration | undefined {
+        if (!folder) return;
+        const here = members.filter((m) => files[m.id] && vscode.Uri.joinPath(folder.uri, files[m.id]).toString() === uri.toString());
+        if (here.length === 0) return;
+        const badge = here.slice(0, 2).map((m) => m.avatar ?? "●").join("");
+        return { badge, tooltip: `${here.map((m) => m.name).join(", ")} ${here.length === 1 ? "is" : "are"} here` };
+    }
 
     function changed() {
         sidebar.update();
@@ -2490,9 +2685,16 @@ export function activate(context: vscode.ExtensionContext) {
                 const oldRole = myRole();
                 online = users;
                 members = everyone;
+                filesChanged.fire(undefined);
                 if (oldRole && oldRole !== "owner" && isOwner()) showInfo(`jamboree: you own "${binding.name}" now`);
                 changed();
-            }
+            },
+            onFiles: (now) => {
+                if (current !== binding) return;
+                files = now;
+                sidebar.showFiles(files);
+                filesChanged.fire(undefined);
+            },
         });
     }
 
@@ -3061,6 +3263,8 @@ export function activate(context: vscode.ExtensionContext) {
 
     context.subscriptions.push(
         statusBar,
+        filesChanged,
+        vscode.window.registerFileDecorationProvider({ onDidChangeFileDecorations: filesChanged.event, provideFileDecoration: whoIsIn }),
         { dispose: () => clearInterval(pollJams) },
         vscode.window.registerWebviewViewProvider(SidebarProvider.viewId, sidebar),
 

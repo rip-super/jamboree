@@ -231,6 +231,7 @@
                 ${avatar(u, "sm")}
                 <span class="person-name">${esc(u.name)}</span>
                 <span class="person-about muted small">${esc(about)}</span>
+                <span class="person-file muted small" data-file-of="${esc(u.id)}"></span>
                 ${isOwner && u.id !== state.me?.id ? `<button class="btn-link small person-manage" data-action="manageMembers" data-user="${esc(u.id)}" aria-label="Manage ${esc(u.name)}">Manage</button>` : ""}
             </li>`;
         };
@@ -345,6 +346,7 @@
         html += `<footer class="footer"><button class="btn-link small" data-action="openSettings">Extension settings</button></footer>`;
         app.innerHTML = html;
         applyPersonColors();
+        showFiles();
 
         if (focusId) {
             const el = /** @type {HTMLInputElement | null} */ (document.getElementById(focusId));
@@ -352,6 +354,14 @@
                 el.focus();
                 if (sel && el.setSelectionRange) { try { el.setSelectionRange(sel[0], sel[1]); } catch { } }
             }
+        }
+    }
+
+    function showFiles() {
+        for (const el of app.querySelectorAll("[data-file-of]")) {
+            const path = state.files[/** @type {HTMLElement} */ (el).dataset.fileOf || ""] ?? "";
+            el.textContent = path.split("/").pop();
+            /** @type {HTMLElement} */ (el).title = path;
         }
     }
 
@@ -524,6 +534,10 @@
         if (msg.type === "state") {
             state = msg.state;
             render();
+        } else if (msg.type === "files") {
+            if (!state) return;
+            state.files = msg.files;
+            showFiles();
         } else if (msg.type === "editProfile") {
             if (!editingProfile) clearProfileDrafts();
             editingProfile = true; render();

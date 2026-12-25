@@ -690,6 +690,7 @@ interface JamRoom {
     snapshots: Map<string, SnapshotInfo>;
     peers: Set<Peer>;
     purged: Set<string>;
+    cursorTimer?: NodeJS.Timeout;
 }
 
 const rooms = new Map<string, JamRoom>();
@@ -905,6 +906,26 @@ function broadcastPresence(jamId: string) {
     for (const p of room.peers) p.send(msg);
 }
 
+interface Cursor { client: number; file: string | null; anchor?: string; head?: string; movedAt: number };
+const connectionCursor = new Map<object, Cursor>();
+const CURSOR_BATCH_MS = 50;
+const RELATIVE_POSITION = /^[A-Za-z0-9+/]{1,100}={0,2}$/;
+
+function broadcastCursors(jamId: string) {
+    const room = rooms.get(jamId);
+    if (!room || room.cursorTimer) return;
+    room.cursorTimer = setTimeout(() => {
+        room.cursorTimer = undefined;
+        const cursors = [];
+        for (const p of room.peers) {
+            const cursor = connectionCursor.get(p);
+            if (cursor?.file) cursors.push({ ...cursor, userId: connectionUser.get(p)?.id });
+        }
+        const msg = JSON.stringify({ type: "cursors", cursors });
+        for (const p of room.peers) p.send(msg);
+    }, CURSOR_BATCH_MS);
+}
+
 function broadcastProfile(userId: string) {
     for (const { jam_id } of membershipsOf.all(userId) as { jam_id: string }[]) broadcastPresence(jam_id);
 }
@@ -929,6 +950,7 @@ function disconnectMember(jamId: string, userId: string, newRole?: string) {
         ws.close(4001, "removed");
     }
     broadcastPresence(jamId);
+    broadcastCursors(jamId);
     dropRoomIfEmpty(jamId);
 }
 
@@ -1507,7 +1529,9 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
         room.peers.add(ws);
         connectionJam.set(ws, jam.id);
 
-        ws.send(JSON.stringify({ type: "session", clientId: allocateClientId(jam.id, room, me.id), role: member.role }));
+        const client = allocateClientId(jam.id, room, me.id);
+        connectionCursor.set(ws, { client, file: null, movedAt: 0 });
+        ws.send(JSON.stringify({ type: "session", clientId: client, role: member.role }));
         ws.send(JSON.stringify({ type: "tree", update: Buffer.from(Y.encodeStateAsUpdate(room.tree)).toString("base64") }));
         const have: Record<string, string> = member.role !== "viewer" && msg.have && typeof msg.have === "object" ? msg.have : {};
         let sent = 0;
@@ -1528,6 +1552,7 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
         }
         ws.send(JSON.stringify({ type: "synced" }));
         broadcastPresence(jam.id);
+        broadcastCursors(jam.id);
         return;
     }
 
@@ -1535,6 +1560,18 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
     if (!jamId || !me) return;
     const room = rooms.get(jamId);
     if (!room) return;
+
+    if (msg.type === "cursor") {
+        const cursor = connectionCursor.get(ws);
+        if (!cursor) return;
+        const located = [msg.anchor, msg.head].every((position) => typeof position === "string" && RELATIVE_POSITION.test(position));
+        cursor.file = room.files.has(msg.file) ? msg.file : null;
+        cursor.anchor = located ? msg.anchor : undefined;
+        cursor.head = located ? msg.head : undefined;
+        cursor.movedAt = Date.now();
+        broadcastCursors(jamId);
+        return;
+    }
 
     if (msg.type === "tree" || msg.type === "update") {
         const refused = whyCantEdit(jamId, me.id);
@@ -1638,12 +1675,14 @@ app.get("/ws", upgradeWebSocket(() => ({
         const jamId = connectionJam.get(ws);
         connectionJam.delete(ws);
         connectionUser.delete(ws);
+        connectionCursor.delete(ws);
         lastHeard.delete(ws);
         if (jamId) {
             const room = rooms.get(jamId);
             if (room) {
                 room.peers.delete(ws);
                 broadcastPresence(jamId);
+                broadcastCursors(jamId);
             }
             dropRoomIfEmpty(jamId);
         }

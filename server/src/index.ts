@@ -8,6 +8,7 @@ import * as Y from "yjs";
 import Database from "better-sqlite3";
 import { createHash, randomBytes, randomInt } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { statfsSync } from "node:fs";
 
 const app = new Hono();
 const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
@@ -131,7 +132,7 @@ db.exec(`
 `);
 db.exec("CREATE INDEX IF NOT EXISTS snapshot_versions_by_hash ON snapshot_versions (jam_id, hash)");
 
-db.exec(`INSERT OR IGNORE INTO snapshot_versions (jam_id, file_id, version, hash, created_at) SELECT jam_id, file_id, 1, hash, updated_at FROM snapshots`);
+db.exec(`INSERT INTO snapshot_versions (jam_id, file_id, version, hash, created_at) SELECT jam_id, file_id, 1, hash, updated_at FROM snapshots s WHERE NOT EXISTS (SELECT 1 FROM snapshot_versions v WHERE v.jam_id = s.jam_id AND v.file_id = s.file_id)`);
 
 db.exec(`
     CREATE TABLE IF NOT EXISTS edit_log (
@@ -382,6 +383,8 @@ const setUserPicture = db.transaction((userId: string, picture: Picture | null) 
 
 const ROLE_RANK: Record<string, number> = { editor: 1, owner: 2 };
 const membershipsOf = db.prepare("SELECT jam_id, role, joined_at FROM members WHERE user_id = ?");
+const memberCount = db.prepare("SELECT COUNT(*) as n FROM members WHERE jam_id = ?");
+const ownedJamCount = db.prepare("SELECT COUNT(*) as n FROM jams WHERE owner_id = ?");
 const membershipOf = db.prepare("SELECT role FROM members WHERE jam_id = ? AND user_id = ?");
 const setRole = db.prepare("UPDATE members SET role = ? WHERE jam_id = ? AND user_id = ?");
 
@@ -523,14 +526,64 @@ function hashOf(data: Buffer): string {
     return createHash("sha256").update(data).digest("hex");
 }
 
+const decrementBlob = db.prepare("UPDATE blobs SET ref_count = ref_count - 1 WHERE hash = ?");
+const deleteEmptyBlob = db.prepare("DELETE FROM blobs WHERE hash = ? AND ref_count <= 0");
+const deleteSnapshotVersion = db.prepare("DELETE FROM snapshot_versions WHERE jam_id = ? AND file_id = ? AND version = ?");
+const jamHasBlob = db.prepare("SELECT 1 FROM snapshot_versions WHERE jam_id = ? AND hash = ? LIMIT 1");
+const replacedVersions = db.prepare(`
+    SELECT v.file_id, v.version, v.hash, b.stored_bytes
+    FROM snapshot_versions v JOIN blobs b ON b.hash = v.hash
+    WHERE v.jam_id = ? AND NOT EXISTS (SELECT 1 FROM snapshots s WHERE s.jam_id = v.jam_id AND s.file_id = v.file_id AND s.hash = v.hash)
+    ORDER BY v.created_at, v.version
+`);
+const bytesByKind = db.prepare(`
+    SELECT
+        (SELECT COALESCE(SUM(LENGTH(state)), 0) FROM live_docs WHERE jam_id = @jamId) AS liveBytes,
+        (SELECT COALESCE(SUM(stored_bytes), 0) FROM blobs WHERE hash IN (SELECT hash FROM snapshot_versions WHERE jam_id = @jamId)) AS snapshotBytes,
+        (SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM edit_log WHERE jam_id = @jamId) AS editLogBytes,
+        (SELECT COALESCE(SUM(LENGTH(state)), 0) FROM checkpoints WHERE jam_id = @jamId) AS checkpointBytes
+`);
+
+const MAX_JAM_BYTES = 1024 * 1024 * 1024;
+const MIN_FREE_DISK_BYTES = 5 * 1024 * 1024 * 1024;
+
+class JamFullError extends Error { }
+
+function jamStorage(jamId: string) {
+    const bytes = bytesByKind.get({ jamId }) as { liveBytes: number; snapshotBytes: number; editLogBytes: number; checkpointBytes: number };
+    return { ...bytes, totalBytes: bytes.liveBytes + bytes.snapshotBytes + bytes.editLogBytes + bytes.checkpointBytes };
+}
+
+function diskIsLow(): boolean {
+    const { bavail, bsize } = statfsSync(".");
+    return bavail * bsize < MIN_FREE_DISK_BYTES;
+}
+
+function dropReplacedVersions(jamId: string, bytesToFree: number): number {
+    let freed = 0;
+    for (const v of replacedVersions.all(jamId) as { file_id: string; version: number; hash: string; stored_bytes: number }[]) {
+        if (freed >= bytesToFree) break;
+        deleteSnapshotVersion.run(jamId, v.file_id, v.version);
+        decrementBlob.run(v.hash);
+        deleteEmptyBlob.run(v.hash);
+        if (!jamHasBlob.get(jamId, v.hash)) freed += v.stored_bytes;
+    }
+    return freed;
+}
+
 const storeSnapshot = db.transaction((jamId: string, fileId: string, hash: string, gzipped: Buffer, size: number) => {
     const current = getPointer.get(jamId, fileId) as { hash: string } | undefined;
     if (current?.hash === hash) return;
 
+    const before = jamStorage(jamId).totalBytes;
     const now = Date.now();
     insertOrBumpBlob.run(hash, gzipped, gzipped.length, size);
     insertSnapshotVersion.run(jamId, fileId, hash, now, jamId, fileId);
     upsertPointer.run(jamId, fileId, hash, now);
+
+    let after = jamStorage(jamId).totalBytes;
+    if (after > MAX_JAM_BYTES) after -= dropReplacedVersions(jamId, after - MAX_JAM_BYTES);
+    if (after > MAX_JAM_BYTES && after > before) throw new JamFullError();
 });
 
 type Peer = { send(d: any): void };
@@ -812,6 +865,9 @@ function rateLimit(limit: number, windowMs: number): MiddlewareHandler {
 }
 
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+const MAX_MEMBERS = 16;
+const MAX_OWNED_JAMS = 10;
+const MAX_GUEST_JAMS = 3;
 app.use(bodyLimit({ maxSize: MAX_UPLOAD_BYTES, onError: (c) => c.json({ error: "that's too big" }, 413) }));
 
 const joinLimit = rateLimit(30, 10 * 60000);
@@ -980,6 +1036,13 @@ app.post("/jams", async (c) => {
     const user = userFromRequest(c);
     if (!user) return c.json({ error: "invalid token" }, 401);
 
+    const owned = (ownedJamCount.get(user.id) as { n: number }).n;
+    if (owned >= MAX_OWNED_JAMS) return c.json({ error: `you can only own ${MAX_OWNED_JAMS} jams` }, 403);
+    if (!user.github && owned >= MAX_GUEST_JAMS) {
+        return c.json({ error: `guests can only own ${MAX_GUEST_JAMS} jams, sign in with GitHub to get ${MAX_OWNED_JAMS}` }, 403);
+    }
+    if (diskIsLow()) return c.json({ error: "the server is almost out of space" }, 503);
+
     const body = await c.req.json().catch(() => null) ?? {};
     const name = typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 100) : "Untitled Jam";
     const id = randomBytes(8).toString("hex");
@@ -1011,6 +1074,9 @@ app.post("/jams/join", async (c) => {
     const jam = getJamByCode.get(code) as { id: string; name: string; invite_code: string } | undefined;
     if (!jam) return c.json({ error: "invalid invite code" }, 404);
 
+    if (!membershipOf.get(jam.id, user.id) && (memberCount.get(jam.id) as { n: number }).n >= MAX_MEMBERS) {
+        return c.json({ error: "that jam is full" }, 403);
+    }
     insertMember.run(jam.id, user.id, "editor", Date.now());
     return c.json({ jamId: jam.id, name: jam.name, inviteCode: jam.invite_code });
 });
@@ -1020,15 +1086,9 @@ app.get("/jams/:id/stats", (c) => {
     if (!user) return c.json({ error: "invalid token" }, 401);
     const jamId = c.req.param("id");
     if (!membershipOf.get(jamId, user.id)) return c.json({ error: "no such jam" }, 404);
-    const live = (db.prepare("SELECT COALESCE(SUM(LENGTH(state)),0) as b FROM live_docs WHERE jam_id=?").get(jamId) as { b: number }).b;
-    const snap = (db.prepare(
-        "SELECT COALESCE(SUM(stored_bytes),0) as b FROM blobs WHERE hash IN (SELECT hash FROM snapshot_versions WHERE jam_id=?)"
-    ).get(jamId) as { b: number }).b;
-    const log = (db.prepare("SELECT COALESCE(SUM(LENGTH(payload)),0) as b FROM edit_log WHERE jam_id=?").get(jamId) as { b: number }).b;
-    const checkpointBytes = (db.prepare("SELECT COALESCE(SUM(LENGTH(state)),0) as b FROM checkpoints WHERE jam_id=?").get(jamId) as { b: number }).b;
     const liveFiles = (db.prepare("SELECT COUNT(*) as n FROM live_docs WHERE jam_id=?").get(jamId) as { n: number }).n;
     const snapshotFiles = (db.prepare("SELECT COUNT(*) as n FROM snapshots WHERE jam_id=?").get(jamId) as { n: number }).n;
-    return c.json({ liveFiles, snapshotFiles, liveBytes: live, snapshotBytes: snap, editLogBytes: log, checkpointBytes, totalBytes: live + snap + log + checkpointBytes });
+    return c.json({ liveFiles, snapshotFiles, ...jamStorage(jamId) });
 });
 
 app.get("/jams/:id/files/:fileId/replay", (c) => {
@@ -1045,7 +1105,6 @@ app.get("/jams/:id/files/:fileId/replay", (c) => {
 
 const SHA256 = /^[0-9a-f]{64}$/;
 const getBlob = db.prepare("SELECT data, gzip FROM blobs WHERE hash = ?");
-const jamHasBlob = db.prepare("SELECT 1 FROM snapshot_versions WHERE jam_id = ? AND hash = ? LIMIT 1");
 
 app.put("/jams/:id/files/:fileId/snapshot", async (c) => {
     const user = userFromRequest(c);
@@ -1053,6 +1112,8 @@ app.put("/jams/:id/files/:fileId/snapshot", async (c) => {
     const jamId = c.req.param("id");
     const fileId = c.req.param("fileId");
     if (!membershipOf.get(jamId, user.id)) return c.json({ error: "no such jam" }, 404);
+
+    if (diskIsLow()) return c.json({ error: "the server is almost out of space" }, 503);
 
     const hash = c.req.header("x-sha256") ?? "";
     if (!SHA256.test(hash)) return c.json({ error: "x-sha256 must be the sha-256 of the file" }, 400);
@@ -1082,6 +1143,9 @@ app.put("/jams/:id/files/:fileId/snapshot", async (c) => {
         const msg = JSON.stringify({ type: "snapshot", id: fileId, ...info });
         for (const p of room.peers) p.send(msg);
         return c.json(info);
+    } catch (err) {
+        if (err instanceof JamFullError) return c.json({ error: "this jam is out of space" }, 507);
+        throw err;
     } finally {
         dropRoomIfEmpty(jamId);
     }

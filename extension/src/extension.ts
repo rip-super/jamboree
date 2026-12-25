@@ -700,6 +700,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         return upload;
     }
 
+    let warnedJamFull = false;
     async function putSnapshot(path: string, entry: TreeEntry, bytes: Uint8Array) {
         const hash = hashBytes(bytes);
         if (lastSnapshotHash.get(entry.id) === hash) return;
@@ -711,14 +712,22 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                 body,
                 signal: AbortSignal.timeout(120_000),
             });
-            return res.ok || res.status === 413 ? res.status : null;
+            return res.ok || res.status === 413 || res.status === 507 ? res.status : null;
         });
+        if (status === 507) {
+            if (!stopped && !warnedJamFull) {
+                warnedJamFull = true;
+                vscode.window.showWarningMessage(`jamboree: couldn't upload ${path} because this jam is out of space. Code still syncs, but new images, lockfiles and other big files won't reach your friends until some are deleted from the jam.`);
+            }
+            return;
+        }
         if (status === null || status === 413) {
             if (!stopped && pathOfId.has(entry.id)) {
                 vscode.window.showWarningMessage(`jamboree: couldn't upload ${path}${status === 413 ? " because it's too big" : ""}. Your friends don't have this version.`);
             }
             return;
         }
+        warnedJamFull = false;
         lastSnapshotHash.set(entry.id, hash);
         if (entryAt(path)?.id === entry.id) touchBaseline(path, { id: entry.id, hash });
     }
@@ -2251,7 +2260,11 @@ export function activate(context: vscode.ExtensionContext) {
 
         try {
             const res = await api("POST", "/jams", { name });
-            if (!res.ok) throw new Error(`server said ${res.status}`);
+            if (!res.ok) {
+                const body = await res.json().catch(() => ({})) as { error?: string };
+                vscode.window.showErrorMessage(`jamboree: couldn't create the jam (${body.error ?? `server said ${res.status}`})`);
+                return;
+            }
             const jam = await res.json() as { jamId: string; name: string; inviteCode: string };
             void refreshJams();
             await switchToJam(target, { jamId: jam.jamId, name: jam.name, inviteCode: jam.inviteCode }, "created");
@@ -2273,6 +2286,7 @@ export function activate(context: vscode.ExtensionContext) {
             return { ok: false, error: `Couldn't reach the server at ${serverUrl()}.` };
         }
         if (res.status === 404) return { ok: false, error: "No jam has that invite code. Check it and try again." };
+        if (res.status === 403) return { ok: false, error: "That jam is full." };
         if (res.status === 429) return { ok: false, error: "Too many join attempts. Wait a few minutes and try again." };
         if (!res.ok) return { ok: false, error: `The server refused (${res.status}).` };
         const jam = await res.json() as { jamId: string; name: string; inviteCode?: string };

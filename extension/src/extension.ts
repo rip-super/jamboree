@@ -195,6 +195,12 @@ function positionAt(text: string, offset: number): vscode.Position {
     return new vscode.Position(lines.length - 1, lines[lines.length - 1].length);
 }
 
+function findCode(lines: string[], code: string): number[] {
+    const wanted = code.split(/\r\n|\r|\n/).map((line) => line.trim());
+    if (!wanted.some(Boolean)) return [];
+    return lines.map((_, i) => i).filter((i) => wanted.every((line, n) => lines[i + n]?.trim() === line));
+}
+
 function takeChanges(ytext: Y.Text, changes: readonly vscode.TextDocumentContentChangeEvent[], text: string) {
     const before = text.length - changes.reduce((n, change) => n + change.text.length - change.rangeLength, 0);
     if (before === ytext.length) {
@@ -263,11 +269,11 @@ interface ChatMessage {
     at: number;
 }
 
-interface CommentThreadInfo { id: number; file: string; start: string; end: string; quote: string; resolved: number }
+interface CommentThreadInfo { id: number; file: string; start: string; end: string; quote: string; unique: number; path: string | null; resolved: number }
 interface CommentInfo { id: number; thread: number; userId: string; body: string; at: number; editedAt: number | null }
 interface CommentsMessage { threads: CommentThreadInfo[]; comments: CommentInfo[]; people: OnlineUser[]; gone?: number; history?: boolean }
-interface CommentAnchor { file: string; start: string; end: string; quote: string }
-interface CommentPlace { uri: vscode.Uri; range: vscode.Range }
+interface CommentAnchor { file: string; start: string; end: string }
+interface CommentPlace { uri: vscode.Uri; range: vscode.Range; movedTo?: CommentAnchor; outdated?: boolean }
 
 interface MyJam {
     jamId: string;
@@ -617,7 +623,7 @@ interface SyncSession extends vscode.Disposable {
     pathOf(uri: vscode.Uri): string | null;
     comment(change: object): boolean;
     canComment(uri: vscode.Uri): boolean;
-    anchorAt(uri: vscode.Uri, range: vscode.Range): CommentAnchor | null;
+    anchorAt(uri: vscode.Uri, range: vscode.Range): CommentAnchor & { quote: string; unique: boolean } | null;
     placeOf(thread: CommentThreadInfo): CommentPlace | "syncing" | null;
 }
 
@@ -1384,17 +1390,21 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         return marks;
     }
 
-    function locate(file: string, position: string | undefined): vscode.Position | null {
+    function offsetOf(file: string, position: string | undefined): number | null {
         const ydoc = docs.get(file);
         if (!ydoc || !position) return null;
         try {
             const relative = Y.decodeRelativePosition(new Uint8Array(Buffer.from(position, "base64")));
             const absolute = Y.createAbsolutePositionFromRelativePosition(relative, ydoc);
-            const ytext = ydoc.getText("content");
-            return absolute?.type === ytext ? positionAt(ytext.toString(), absolute.index) : null;
+            return absolute?.type === ydoc.getText("content") ? absolute.index : null;
         } catch {
             return null;
         }
+    }
+
+    function locate(file: string, position: string | undefined): vscode.Position | null {
+        const offset = offsetOf(file, position);
+        return offset === null ? null : positionAt(docs.get(file)!.getText("content").toString(), offset);
     }
 
     function showFriendFiles() {
@@ -1461,17 +1471,43 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     }
 
     function placeOf(thread: CommentThreadInfo): CommentPlace | "syncing" | null {
-        if (syncing.has(thread.file) || mirrors.has(thread.file)) return "syncing";
-        const path = pathOfId.get(thread.file);
-        const uri = path && isOurs(path, thread.file) ? jamUri(path) : null;
-        const start = locate(thread.file, thread.start);
-        const end = locate(thread.file, thread.end);
-        if (!uri || !start || !end) return null;
-        const range = new vscode.Range(start, end);
-        return { uri, range: range.with(range.start.with({ character: 0 })) };
+        const path = pathOfId.get(thread.file) ?? thread.path;
+        const file = path ? entryAt(path)?.id : undefined;
+        if (!path || !file) return null;
+        if (syncing.has(file) || mirrors.has(file)) return "syncing";
+        const uri = isOurs(path, file) ? jamUri(path) : null;
+        const ytext = docs.get(file)?.getText("content");
+        const recreated = file !== thread.file;
+        const start = recreated ? 0 : offsetOf(file, thread.start);
+        const end = recreated ? 0 : offsetOf(file, thread.end);
+        if (!uri || !ytext || start === null || end === null) return null;
+
+        const text = ytext.toString();
+        const wholeLines = (from: number, to: number) => {
+            const range = new vscode.Range(positionAt(text, from), positionAt(text, to));
+            return range.with(range.start.with({ character: 0 }));
+        };
+        if (!recreated && (start < end || !thread.quote.trim())) return { uri, range: wholeLines(start, end) };
+
+        const lines = text.split(/(\r\n|\r|\n)/);
+        const height = thread.quote.split(/\r\n|\r|\n/).length;
+        const matches = findCode(lines.filter((_, i) => i % 2 === 0), thread.quote).map((line) => codeBetween(lines, line, line + height - 1));
+        const restored = recreated ? undefined : matches.find(({ from, to }) => from <= start && start <= to + 2);
+        const found = restored ?? (thread.unique && matches.length === 1 ? matches[0] : undefined);
+        if (!found) return { uri, range: wholeLines(start, start), outdated: true };
+        return { uri, range: wholeLines(found.from, found.to), movedTo: { file, ...encodeCode(ytext, found) } };
     }
 
-    function anchorAt(uri: vscode.Uri, range: vscode.Range): CommentAnchor | null {
+    function codeBetween(lines: string[], first: number, last: number): { from: number; to: number } {
+        const from = lines.slice(0, first * 2).join("").length;
+        return { from, to: from + lines.slice(first * 2, last * 2 + 1).join("").length };
+    }
+
+    function encodeCode(ytext: Y.Text, { from, to }: { from: number; to: number }) {
+        return { start: encodePosition(ytext, from), end: encodePosition(ytext, to, -1) };
+    }
+
+    function anchorAt(uri: vscode.Uri, range: vscode.Range): CommentAnchor & { quote: string; unique: boolean } | null {
         const path = relPath(uri);
         const entry = path ? entryAt(path) : undefined;
         if (!path || entry?.kind !== "live" || !isOurs(path, entry.id)) return null;
@@ -1479,10 +1515,12 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         if (!ytext) return null;
         const { start, end } = range;
         const last = end.line > start.line && end.character === 0 ? end.line - 1 : end.line;
-        const lines = ytext.toString().split(/(\r\n|\r|\n)/);
-        const from = lines.slice(0, start.line * 2).join("").length;
-        const code = lines.slice(start.line * 2, last * 2 + 1).join("");
-        return { file: entry.id, start: encodePosition(ytext, from), end: encodePosition(ytext, from + code.length, -1), quote: code.slice(0, MAX_QUOTE_LENGTH) };
+        const text = ytext.toString();
+        const lines = text.split(/(\r\n|\r|\n)/);
+        const code = codeBetween(lines, start.line, last);
+        const quote = text.slice(code.from, code.to).slice(0, MAX_QUOTE_LENGTH);
+        const unique = findCode(lines.filter((_, i) => i % 2 === 0), quote).length === 1;
+        return { file: entry.id, ...encodeCode(ytext, code), quote, unique };
     }
 
     let followed: { userId: string; file: string | null; opened: boolean; inView: boolean; topLine: number } | null = null;
@@ -2623,7 +2661,7 @@ class JamComments implements vscode.Disposable {
 
     codeMoved(files?: Set<string>) {
         if (!files) this.readyFor = this.read().session;
-        this.draw(files && new Set([...this.threads.values()].filter((thread) => files.has(thread.file)).map((thread) => thread.id)));
+        this.draw(files && new Set([...this.threads.values()].filter((thread) => files.has(thread.file) || thread.path !== null).map((thread) => thread.id)));
     }
 
     draw(ids: Set<number> = new Set([...this.threads.keys(), ...this.shown.keys()])) {
@@ -2641,6 +2679,10 @@ class JamComments implements vscode.Disposable {
             const comments = byThread.get(id);
             const place = info && comments ? session.placeOf(info) : null;
             if (place === "syncing") continue;
+            if (info && place?.movedTo) {
+                session.comment({ action: "move", thread: id, was: info.start, ...place.movedTo });
+                Object.assign(info, place.movedTo, { path: null });
+            }
             if (info && comments && place) this.drawThread(this.controller, info, comments, place);
             else this.hide(id);
         }
@@ -2652,8 +2694,8 @@ class JamComments implements vscode.Disposable {
     }
 
     private drawThread(controller: vscode.CommentController, info: CommentThreadInfo, comments: CommentInfo[], place: CommentPlace) {
-        const bubbles = comments.map((comment) => this.bubble(comment));
-        const look = JSON.stringify([info.resolved, bubbles], (key, value) => key === "iconPath" ? undefined : value);
+        const bubbles = comments.map((comment, i) => this.bubble(comment, place.outdated && i === 0 ? info.quote : undefined));
+        const look = JSON.stringify([info.resolved, place.outdated, bubbles], (key, value) => key === "iconPath" ? undefined : value);
         let shown = this.shown.get(info.id);
         let open = false;
         if (!shown && this.openNext && comments[0].userId === this.read().myId) {
@@ -2675,6 +2717,7 @@ class JamComments implements vscode.Disposable {
         if (shown.look === look) return;
         shown.look = look;
         thread.comments = bubbles;
+        thread.label = place.outdated ? "Outdated, this code is gone" : "";
         const state = info.resolved ? "resolved" : "open";
         if (thread.contextValue === state) return;
         if (info.resolved) thread.collapsibleState = vscode.CommentThreadCollapsibleState.Collapsed;
@@ -2682,7 +2725,7 @@ class JamComments implements vscode.Disposable {
         thread.state = info.resolved ? vscode.CommentThreadState.Resolved : vscode.CommentThreadState.Unresolved;
     }
 
-    private bubble(comment: CommentInfo): ShownComment {
+    private bubble(comment: CommentInfo, lostCode?: string): ShownComment {
         const { myId, isOwner, members } = this.read();
         const person = members.find((member) => member.id === comment.userId) ?? this.people.get(comment.userId);
         const image = person?.picture ? this.pictureOf(person.picture) : undefined;
@@ -2697,7 +2740,9 @@ class JamComments implements vscode.Disposable {
         bubble.picture = picture;
         bubble.timestamp = new Date(comment.at);
         bubble.label = comment.editedAt ? "edited" : undefined;
-        if (bubble.mode === vscode.CommentMode.Preview) bubble.body = comment.body;
+        if (bubble.mode === vscode.CommentMode.Preview) {
+            bubble.body = lostCode ? new vscode.MarkdownString().appendText(comment.body).appendCodeblock(lostCode) : comment.body;
+        }
         return bubble;
     }
 
@@ -2739,9 +2784,11 @@ class JamComments implements vscode.Disposable {
     }
 
     setEditing(comment: ShownComment, editing: boolean) {
+        const info = this.comments.get(comment.id);
+        if (!info) return;
         comment.mode = editing ? vscode.CommentMode.Editing : vscode.CommentMode.Preview;
-        const thread = this.comments.get(comment.id)?.thread;
-        if (thread !== undefined) this.draw(new Set([thread]));
+        comment.body = info.body;
+        this.draw(new Set([info.thread]));
     }
 
     saveEdit(comment: ShownComment) {

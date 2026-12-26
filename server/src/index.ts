@@ -246,6 +246,8 @@ db.exec(`
         start_at TEXT NOT NULL,
         end_at TEXT NOT NULL,
         quote TEXT NOT NULL,
+        unique_code INTEGER NOT NULL DEFAULT 0,
+        path TEXT,
         resolved INTEGER NOT NULL DEFAULT 0
     )
 `);
@@ -801,6 +803,7 @@ function watchTree(jamId: string, room: JamRoom) {
             if (room.files.has(fileId)) continue;
             logEvent(jamId, fileId, userId, "delete", null, { meta: { path }, path });
             if (userId) announceDeleted(jamId, room, userId, path);
+            commentsGone(jamId, room, fileId, path);
             purgeFile(jamId, room, fileId);
         }
     });
@@ -1044,18 +1047,21 @@ const MAX_COMMENT_BYTES = 2 * 1024 * 1024;
 const MAX_COMMENT_BYTES_EACH = 256 * 1024;
 const COMMENT_OVERHEAD_BYTES = 200;
 
-const THREAD_COLUMNS = "id, file_id AS file, start_at AS start, end_at AS end, quote, resolved";
+const THREAD_COLUMNS = "id, file_id AS file, start_at AS start, end_at AS end, quote, unique_code AS \"unique\", path, resolved";
 const COMMENT_COLUMNS = "id, thread_id AS thread, user_id AS userId, body, created_at AS at, edited_at AS editedAt";
 const threadsOf = db.prepare(`SELECT ${THREAD_COLUMNS} FROM comment_threads WHERE jam_id = ? ORDER BY id`);
 const commentsOf = db.prepare(`SELECT ${COMMENT_COLUMNS} FROM comments WHERE jam_id = ? ORDER BY id`);
 const commentersOf = db.prepare("SELECT id, name, color, avatar, picture FROM users WHERE id IN (SELECT user_id FROM comments WHERE jam_id = ?)");
 const getThread = db.prepare(`SELECT ${THREAD_COLUMNS} FROM comment_threads WHERE jam_id = ? AND id = ?`);
 const getComment = db.prepare(`SELECT ${COMMENT_COLUMNS} FROM comments WHERE jam_id = ? AND id = ?`);
-const insertThread = db.prepare("INSERT INTO comment_threads (jam_id, file_id, user_id, start_at, end_at, quote) VALUES (?, ?, ?, ?, ?, ?)");
+const insertThread = db.prepare("INSERT INTO comment_threads (jam_id, file_id, user_id, start_at, end_at, quote, unique_code) VALUES (?, ?, ?, ?, ?, ?, ?)");
 const insertComment = db.prepare("INSERT INTO comments (jam_id, thread_id, user_id, body, created_at) VALUES (?, ?, ?, ?, ?)");
 const editComment = db.prepare("UPDATE comments SET body = ?, edited_at = ? WHERE id = ?");
 const removeComment = db.prepare("DELETE FROM comments WHERE id = ?");
 const removeEmptyThread = db.prepare("DELETE FROM comment_threads WHERE id = ? AND NOT EXISTS (SELECT 1 FROM comments WHERE thread_id = comment_threads.id)");
+const moveThread = db.prepare("UPDATE comment_threads SET file_id = ?, start_at = ?, end_at = ?, path = NULL WHERE id = ?");
+const rememberPath = db.prepare("UPDATE comment_threads SET path = ? WHERE jam_id = ? AND file_id = ?");
+const threadsIn = db.prepare(`SELECT ${THREAD_COLUMNS} FROM comment_threads WHERE jam_id = ? AND file_id = ?`);
 const resolveThread = db.prepare("UPDATE comment_threads SET resolved = ? WHERE id = ?");
 const commentBytes = db.prepare(`
     SELECT COALESCE(SUM(bytes), 0) AS everyone, COALESCE(SUM(CASE WHEN user_id = ? THEN bytes END), 0) AS mine FROM (
@@ -1065,11 +1071,11 @@ const commentBytes = db.prepare(`
     )
 `);
 
-interface CommentThread { id: number; file: string; start: string; end: string; quote: string; resolved: number };
+interface CommentThread { id: number; file: string; start: string; end: string; quote: string; unique: number; path: string | null; resolved: number };
 interface Comment { id: number; thread: number; userId: string; body: string; at: number; editedAt: number | null };
 
-const startThread = db.transaction((jamId: string, userId: string, thread: Omit<CommentThread, "id" | "resolved">, body: string) => {
-    const id = Number(insertThread.run(jamId, thread.file, userId, thread.start, thread.end, thread.quote).lastInsertRowid);
+const startThread = db.transaction((jamId: string, userId: string, thread: Omit<CommentThread, "id" | "path" | "resolved">, body: string) => {
+    const id = Number(insertThread.run(jamId, thread.file, userId, thread.start, thread.end, thread.quote, thread.unique).lastInsertRowid);
     return { id, comment: Number(insertComment.run(jamId, id, userId, body, Date.now()).lastInsertRowid) };
 });
 
@@ -1080,6 +1086,12 @@ const deleteComment = db.transaction((comment: Comment) => {
 
 function withoutControlCharacters(text: string): string {
     return text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+}
+
+function commentsGone(jamId: string, room: JamRoom, fileId: string, path: string) {
+    if (rememberPath.run(path, jamId, fileId).changes === 0) return;
+    const msg = JSON.stringify({ type: "comments", threads: threadsIn.all(jamId, fileId), comments: [], people: [] });
+    for (const p of room.peers) p.send(msg);
 }
 
 function whyNoRoom(jamId: string, userId: string, text: string): string | null {
@@ -1097,6 +1109,16 @@ function changeComments(jamId: string, room: JamRoom, user: User, msg: any): str
     };
     const thread = Number.isSafeInteger(msg.thread) ? getThread.get(jamId, msg.thread) as CommentThread | undefined : undefined;
     const comment = Number.isSafeInteger(msg.id) ? getComment.get(jamId, msg.id) as Comment | undefined : undefined;
+
+    const located = [msg.start, msg.end].every((position) => typeof position === "string" && RELATIVE_POSITION.test(position))
+        && typeof msg.file === "string" && room.files.get(msg.file)?.kind === "live";
+
+    if (msg.action === "move") {
+        if (!thread || !located || msg.was !== thread.start || whyCantEdit(jamId, user.id)) return null;
+        moveThread.run(msg.file, msg.start, msg.end, thread.id);
+        tell({ threads: [getThread.get(jamId, thread.id)] });
+        return null;
+    }
 
     if (msg.action === "resolve") {
         if (!thread) return "that comment was deleted";
@@ -1140,13 +1162,11 @@ function changeComments(jamId: string, room: JamRoom, user: User, msg: any): str
         return null;
     }
 
-    const located = [msg.start, msg.end].every((position) => typeof position === "string" && RELATIVE_POSITION.test(position));
-    if (!located || typeof msg.quote !== "string" || msg.quote.length > MAX_QUOTE_LENGTH) return "that comment isn't attached to any code";
-    if (typeof msg.file !== "string" || room.files.get(msg.file)?.kind !== "live") return "that file isn't in this jam anymore";
+    if (!located || typeof msg.quote !== "string" || msg.quote.length > MAX_QUOTE_LENGTH) return "that comment isn't attached to any code in this jam";
     const quote = withoutControlCharacters(msg.quote);
     const full = whyNoRoom(jamId, user.id, body + quote);
     if (full) return full;
-    const added = startThread(jamId, user.id, { file: msg.file, start: msg.start, end: msg.end, quote }, body);
+    const added = startThread(jamId, user.id, { file: msg.file, start: msg.start, end: msg.end, quote, unique: Number(msg.unique === true) }, body);
     tell({ threads: [getThread.get(jamId, added.id)], comments: [getComment.get(jamId, added.comment)] });
     return null;
 }

@@ -133,7 +133,7 @@ package and install the extension:
 ```sh
 cd extension
 npx @vscode/vsce package --no-dependencies
-code --install-extension jamboree-1.3.0.vsix
+code --install-extension jamboree-1.4.0.vsix
 ```
 
 ### website

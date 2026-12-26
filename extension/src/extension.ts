@@ -41,7 +41,7 @@ const SHA256 = /^[0-9a-f]{64}$/;
 const gzipAsync = promisify(gzip);
 const HEARTBEAT_MS = 30_000;
 
-const PROTOCOL_VERSION = 5;
+const PROTOCOL_VERSION = 6;
 const ROLE_CHANGED = 4002;
 
 const IGNORE = ["node_modules", ".git", ".vscode", ".jamboree"];

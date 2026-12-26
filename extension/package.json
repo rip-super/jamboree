@@ -150,6 +150,18 @@
                 "icon": "$(issue-reopened)"
             },
             {
+                "command": "jamboree.showResolvedComments",
+                "title": "Show Resolved Comments",
+                "category": "Jamboree",
+                "icon": "$(eye)"
+            },
+            {
+                "command": "jamboree.hideResolvedComments",
+                "title": "Hide Resolved Comments",
+                "category": "Jamboree",
+                "icon": "$(eye-closed)"
+            },
+            {
                 "command": "jamboree.editComment",
                 "title": "Edit",
                 "category": "Jamboree",
@@ -344,6 +356,14 @@
                     "when": "false"
                 },
                 {
+                    "command": "jamboree.showResolvedComments",
+                    "when": "jamboree.inJam && !jamboree.showingResolved"
+                },
+                {
+                    "command": "jamboree.hideResolvedComments",
+                    "when": "jamboree.inJam && jamboree.showingResolved"
+                },
+                {
                     "command": "jamboree.editComment",
                     "when": "false"
                 },
@@ -451,6 +471,18 @@
                     "when": "commentController == jamboree",
                     "group": "inline@2"
                 }
+            ],
+            "view/title": [
+                {
+                    "command": "jamboree.showResolvedComments",
+                    "when": "view == workbench.panel.comments && jamboree.inJam && !jamboree.showingResolved",
+                    "group": "navigation"
+                },
+                {
+                    "command": "jamboree.hideResolvedComments",
+                    "when": "view == workbench.panel.comments && jamboree.inJam && jamboree.showingResolved",
+                    "group": "navigation"
+                }
             ]
         },
         "configuration": {
@@ -511,6 +543,7 @@
         "typescript-eslint": "^8.61.1"
     },
     "dependencies": {
+        "emojilib": "^4.0.3",
         "ignore": "^5.3.2",
         "minimatch": "^11.0.23",
         "ws": "^8.23.4",

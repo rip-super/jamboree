@@ -267,6 +267,17 @@ db.exec(`
 db.exec("CREATE INDEX IF NOT EXISTS comments_by_jam ON comments (jam_id)");
 db.exec("CREATE INDEX IF NOT EXISTS comments_by_thread ON comments (thread_id)");
 
+db.exec(`
+    CREATE TABLE IF NOT EXISTS comment_reactions (
+        jam_id TEXT NOT NULL REFERENCES jams(id),
+        comment_id INTEGER NOT NULL REFERENCES comments(id),
+        user_id TEXT NOT NULL REFERENCES users(id),
+        emoji TEXT NOT NULL,
+        PRIMARY KEY (comment_id, user_id, emoji)
+    )
+`);
+db.exec("CREATE INDEX IF NOT EXISTS comment_reactions_by_jam ON comment_reactions (jam_id)");
+
 db.pragma(`user_version = ${DB_VERSION}`);
 
 const COLORS = ["#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#d19a66"];
@@ -317,7 +328,7 @@ function userFromRequest(c: { req: { header(name: string): string | undefined } 
 const HEX_COLOR = /^#[0-9a-f]{6}$/i;
 const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
-const PICTOGRAPHIC = /\p{Extended_Pictographic}|\p{Regional_Indicator}/u;
+const PICTOGRAPHIC = /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u{20E3}/u;
 
 function isSingleEmoji(s: string): boolean {
     return s.length <= 16 && [...segmenter.segment(s)].length === 1 && PICTOGRAPHIC.test(s);
@@ -499,6 +510,8 @@ const mergeUsers = db.transaction((fromId: string, intoId: string) => {
     db.prepare("UPDATE chat SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
     db.prepare("UPDATE comment_threads SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
     db.prepare("UPDATE comments SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
+    db.prepare("UPDATE OR IGNORE comment_reactions SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
+    db.prepare("DELETE FROM comment_reactions WHERE user_id = ?").run(fromId);
     db.prepare("UPDATE sessions SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
     db.prepare("UPDATE clients SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
     for (const room of rooms.values()) {
@@ -703,7 +716,7 @@ const deleteJam = db.transaction((jamId: string) => {
     for (const { hash } of versionHashes.all(jamId) as { hash: string }[]) {
         if (deleteLastBlob.run(hash).changes === 0) decrementBlob.run(hash);
     }
-    for (const table of ["trees", "live_docs", "snapshots", "snapshot_versions", "edit_log", "clients", "checkpoints", "chat", "comments", "comment_threads", "bans", "members"]) {
+    for (const table of ["trees", "live_docs", "snapshots", "snapshot_versions", "edit_log", "clients", "checkpoints", "chat", "comment_reactions", "comments", "comment_threads", "bans", "members"]) {
         db.prepare(`DELETE FROM ${table} WHERE jam_id = ?`).run(jamId);
     }
     db.prepare("DELETE FROM jams WHERE id = ?").run(jamId);
@@ -1046,9 +1059,11 @@ const MAX_QUOTE_LENGTH = 2000;
 const MAX_COMMENT_BYTES = 2 * 1024 * 1024;
 const MAX_COMMENT_BYTES_EACH = 256 * 1024;
 const COMMENT_OVERHEAD_BYTES = 200;
+const REACTION_BYTES = 40;
+const MAX_REACTIONS_EACH = 10;
 
 const THREAD_COLUMNS = "id, file_id AS file, start_at AS start, end_at AS end, quote, unique_code AS \"unique\", path, resolved";
-const COMMENT_COLUMNS = "id, thread_id AS thread, user_id AS userId, body, created_at AS at, edited_at AS editedAt";
+const COMMENT_COLUMNS = "id, thread_id AS thread, user_id AS userId, body, created_at AS at, edited_at AS editedAt, (SELECT json_group_array(json_array(emoji, user_id)) FROM comment_reactions WHERE comment_id = comments.id) AS reactions";
 const threadsOf = db.prepare(`SELECT ${THREAD_COLUMNS} FROM comment_threads WHERE jam_id = ? ORDER BY id`);
 const commentsOf = db.prepare(`SELECT ${COMMENT_COLUMNS} FROM comments WHERE jam_id = ? ORDER BY id`);
 const commentersOf = db.prepare("SELECT id, name, color, avatar, picture FROM users WHERE id IN (SELECT user_id FROM comments WHERE jam_id = ?)");
@@ -1057,6 +1072,10 @@ const getComment = db.prepare(`SELECT ${COMMENT_COLUMNS} FROM comments WHERE jam
 const insertThread = db.prepare("INSERT INTO comment_threads (jam_id, file_id, user_id, start_at, end_at, quote, unique_code) VALUES (?, ?, ?, ?, ?, ?, ?)");
 const insertComment = db.prepare("INSERT INTO comments (jam_id, thread_id, user_id, body, created_at) VALUES (?, ?, ?, ?, ?)");
 const editComment = db.prepare("UPDATE comments SET body = ?, edited_at = ? WHERE id = ?");
+const addReaction = db.prepare("INSERT OR IGNORE INTO comment_reactions (jam_id, comment_id, user_id, emoji) VALUES (?, ?, ?, ?)");
+const reactionsBy = db.prepare("SELECT COUNT(*) AS n FROM comment_reactions WHERE comment_id = ? AND user_id = ? AND emoji != ?");
+const removeReaction = db.prepare("DELETE FROM comment_reactions WHERE comment_id = ? AND user_id = ? AND emoji = ?");
+const removeReactions = db.prepare("DELETE FROM comment_reactions WHERE comment_id = ?");
 const removeComment = db.prepare("DELETE FROM comments WHERE id = ?");
 const removeEmptyThread = db.prepare("DELETE FROM comment_threads WHERE id = ? AND NOT EXISTS (SELECT 1 FROM comments WHERE thread_id = comment_threads.id)");
 const moveThread = db.prepare("UPDATE comment_threads SET file_id = ?, start_at = ?, end_at = ?, path = NULL WHERE id = ?");
@@ -1068,11 +1087,17 @@ const commentBytes = db.prepare(`
         SELECT user_id, LENGTH(CAST(body AS BLOB)) + ${COMMENT_OVERHEAD_BYTES} AS bytes FROM comments WHERE jam_id = ?
         UNION ALL
         SELECT user_id, LENGTH(CAST(quote AS BLOB)) + ${COMMENT_OVERHEAD_BYTES} AS bytes FROM comment_threads WHERE jam_id = ?
+        UNION ALL
+        SELECT user_id, ${REACTION_BYTES} AS bytes FROM comment_reactions WHERE jam_id = ?
     )
 `);
 
 interface CommentThread { id: number; file: string; start: string; end: string; quote: string; unique: number; path: string | null; resolved: number };
-interface Comment { id: number; thread: number; userId: string; body: string; at: number; editedAt: number | null };
+interface Comment { id: number; thread: number; userId: string; body: string; at: number; editedAt: number | null; reactions: string };
+
+function forClient(comment: Comment) {
+    return { ...comment, reactions: JSON.parse(comment.reactions) as [emoji: string, userId: string][] };
+}
 
 const startThread = db.transaction((jamId: string, userId: string, thread: Omit<CommentThread, "id" | "path" | "resolved">, body: string) => {
     const id = Number(insertThread.run(jamId, thread.file, userId, thread.start, thread.end, thread.quote, thread.unique).lastInsertRowid);
@@ -1080,6 +1105,7 @@ const startThread = db.transaction((jamId: string, userId: string, thread: Omit<
 });
 
 const deleteComment = db.transaction((comment: Comment) => {
+    removeReactions.run(comment.id);
     removeComment.run(comment.id);
     removeEmptyThread.run(comment.thread);
 });
@@ -1095,7 +1121,7 @@ function commentsGone(jamId: string, room: JamRoom, fileId: string, path: string
 }
 
 function whyNoRoom(jamId: string, userId: string, text: string): string | null {
-    const used = commentBytes.get(userId, jamId, jamId) as { everyone: number; mine: number };
+    const used = commentBytes.get(userId, jamId, jamId, jamId) as { everyone: number; mine: number };
     const adding = Buffer.byteLength(text);
     if (used.mine + adding > MAX_COMMENT_BYTES_EACH) return "you have too many comments in this jam, delete some old ones first";
     if (used.everyone + adding > MAX_COMMENT_BYTES) return "this jam has too many comments, delete some old ones first";
@@ -1103,8 +1129,8 @@ function whyNoRoom(jamId: string, userId: string, text: string): string | null {
 }
 
 function changeComments(jamId: string, room: JamRoom, user: User, msg: any): string | null {
-    const tell = (change: { threads?: unknown[]; comments?: unknown[]; gone?: number }) => {
-        const out = JSON.stringify({ type: "comments", threads: [], comments: [], people: [publicProfile(user)], ...change });
+    const tell = ({ comments = [], ...change }: { threads?: unknown[]; comments?: unknown[]; gone?: number }) => {
+        const out = JSON.stringify({ type: "comments", threads: [], comments: (comments as Comment[]).map(forClient), people: [publicProfile(user)], ...change });
         for (const p of room.peers) p.send(out);
     };
     const thread = Number.isSafeInteger(msg.thread) ? getThread.get(jamId, msg.thread) as CommentThread | undefined : undefined;
@@ -1126,6 +1152,19 @@ function changeComments(jamId: string, room: JamRoom, user: User, msg: any): str
         if (refused) return refused;
         resolveThread.run(Number(!!msg.resolved), thread.id);
         tell({ threads: [getThread.get(jamId, thread.id)] });
+        return null;
+    }
+
+    if (msg.action === "react") {
+        if (!comment) return "that comment was deleted";
+        if (typeof msg.emoji !== "string" || !isSingleEmoji(msg.emoji)) return "reactions must be a single emoji";
+        const refused = whyTooFast(jamId, user.id) ?? (msg.on ? whyNoRoom(jamId, user.id, "") : null);
+        if (refused) return refused;
+        const { n } = reactionsBy.get(comment.id, user.id, msg.emoji) as { n: number };
+        if (msg.on && n >= MAX_REACTIONS_EACH) return `you can add at most ${MAX_REACTIONS_EACH} reactions to a comment`;
+        if (msg.on) addReaction.run(jamId, comment.id, user.id, msg.emoji);
+        else removeReaction.run(comment.id, user.id, msg.emoji);
+        tell({ comments: [getComment.get(jamId, comment.id)] });
         return null;
     }
 
@@ -1855,7 +1894,7 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
             ws.send(JSON.stringify({ type: "snapshot", id, ...info }));
         }
         ws.send(JSON.stringify({ type: "chat", messages: chatHistory(jam.id), people: chattersOf.all(jam.id), history: true }));
-        ws.send(JSON.stringify({ type: "comments", threads: threadsOf.all(jam.id), comments: commentsOf.all(jam.id), people: commentersOf.all(jam.id), history: true }));
+        ws.send(JSON.stringify({ type: "comments", threads: threadsOf.all(jam.id), comments: (commentsOf.all(jam.id) as Comment[]).map(forClient), people: commentersOf.all(jam.id), history: true }));
         ws.send(JSON.stringify({ type: "synced" }));
         broadcastPresence(jam.id);
         broadcastCursors(jam.id);

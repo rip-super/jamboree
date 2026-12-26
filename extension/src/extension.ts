@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import * as os from "node:os";
 import { minimatch } from "minimatch";
 import ignoreLib, { type Ignore } from "ignore";
+import emojiWords from "emojilib";
 
 const DEFAULT_SERVER_URL = "https://jamboree-api.sahildash.dev";
 const JOIN_PAGE_URL = "https://jamboree.sahildash.dev/join";
@@ -32,6 +33,7 @@ function wsUrl(): string {
 const TOKEN_KEY = "jamboree.token";
 const BINDINGS_KEY = "jamboree.bindings";
 const CHAT_READ_KEY = "jamboree.chatRead";
+const COMMENTS_SEEN_KEY = "jamboree.commentsSeen";
 
 const SNAPSHOT_SIZE_LIMIT = 2 * 1024 * 1024;
 const SNAPSHOT_SETTLE_MS = 1500;
@@ -270,7 +272,7 @@ interface ChatMessage {
 }
 
 interface CommentThreadInfo { id: number; file: string; start: string; end: string; quote: string; unique: number; path: string | null; resolved: number }
-interface CommentInfo { id: number; thread: number; userId: string; body: string; at: number; editedAt: number | null }
+interface CommentInfo { id: number; thread: number; userId: string; body: string; at: number; editedAt: number | null; reactions: [emoji: string, userId: string][] }
 interface CommentsMessage { threads: CommentThreadInfo[]; comments: CommentInfo[]; people: OnlineUser[]; gone?: number; history?: boolean }
 interface CommentAnchor { file: string; start: string; end: string }
 interface CommentPlace { uri: vscode.Uri; range: vscode.Range; movedTo?: CommentAnchor; outdated?: boolean }
@@ -593,6 +595,8 @@ interface CursorMarks {
 const MAX_CHAT_MESSAGES = 1000;
 const MAX_QUOTE_LENGTH = 2000;
 const COMMENTS_DRAW_MS = 200;
+const QUICK_REACTIONS = ["❤️", "👍", "👎", "😂", "‼️", "❓"];
+const MORE_REACTIONS = "More...";
 const CURSOR_SEND_MS = 100;
 const CURSOR_DRAW_MS = 30;
 const CURSOR_LABEL_MS = 2000;
@@ -2608,6 +2612,25 @@ interface CommentsInput {
     myId?: string;
     isOwner: boolean;
     members: Member[];
+    seen?: number;
+}
+
+async function pickEmoji(): Promise<string | undefined> {
+    const items = Object.entries(emojiWords).map(([emoji, [name, ...words]]) => ({ label: `${emoji} ${name.replaceAll("_", " ")}`, description: words.join(", "), emoji }));
+    const pick = await vscode.window.showQuickPick(items, { title: "React with any emoji", placeHolder: "Search, ex: party", matchOnDescription: true });
+    return pick?.emoji;
+}
+
+function mentionedIn(body: string, members: Member[]): Set<string> {
+    const found = new Set<string>();
+    const text = body.toLowerCase();
+    for (const { index } of text.matchAll(/(?<![\p{L}\p{N}_])@/gu)) {
+        const rest = text.slice(index + 1);
+        const here = members.filter(({ name }) => rest.startsWith(name.toLowerCase()) && !/^[\p{L}\p{N}_]/u.test(rest.slice(name.length)));
+        const longest = Math.max(...here.map(({ name }) => name.length));
+        for (const { id, name } of here) if (name.length === longest) found.add(id);
+    }
+    return found;
 }
 
 interface ShownComment extends vscode.Comment { id: number; picture?: string }
@@ -2616,6 +2639,7 @@ class JamComments implements vscode.Disposable {
     private controller: vscode.CommentController | undefined;
     private readyFor: SyncSession | null = null;
     private openNext = false;
+    private showingResolved = false;
     private threads = new Map<number, CommentThreadInfo>();
     private comments = new Map<number, CommentInfo>();
     private people = new Map<string, OnlineUser>();
@@ -2625,12 +2649,16 @@ class JamComments implements vscode.Disposable {
         provideCommentingRanges: (document) => this.read().session?.canComment(document.uri) ? [new vscode.Range(0, 0, document.lineCount - 1, 0)] : [],
     };
 
-    constructor(private readonly read: () => CommentsInput, private readonly pictureOf: (hash: string) => string | undefined) { }
+    constructor(private readonly read: () => CommentsInput, private readonly pictureOf: (hash: string) => string | undefined, private readonly markSeen: (id: number) => void) { }
 
     start() {
         if (!this.controller) {
             this.controller = vscode.comments.createCommentController("jamboree", "Jamboree");
-            this.controller.options = { prompt: "Reply...", placeHolder: "Write a comment" };
+            this.controller.options = { prompt: "Reply...", placeHolder: "Write a comment, @ mentions someone" };
+            this.controller.reactionHandler = async (comment, { label, authorHasReacted }) => {
+                const emoji = label === MORE_REACTIONS ? await pickEmoji() : label;
+                if (emoji) this.send({ action: "react", id: (comment as ShownComment).id, emoji, on: !authorHasReacted });
+            };
         }
         this.controller.commentingRangeProvider = this.ranges;
     }
@@ -2647,6 +2675,10 @@ class JamComments implements vscode.Disposable {
             this.comments.clear();
         }
         for (const person of msg.people) this.people.set(person.id, person);
+        const nowMentioned = msg.comments.filter((comment) => {
+            const before = this.comments.get(comment.id);
+            return before && !this.mentionsMe(before) && this.mentionsMe(comment);
+        });
         for (const thread of msg.threads) this.threads.set(thread.id, thread);
         for (const comment of msg.comments) this.comments.set(comment.id, comment);
         const touched = new Set([...msg.threads.map((thread) => thread.id), ...msg.comments.map((comment) => comment.thread)]);
@@ -2657,6 +2689,73 @@ class JamComments implements vscode.Disposable {
             this.bubbles.delete(gone.id);
         }
         this.draw(touched);
+        for (const comment of nowMentioned) void this.notify([comment]);
+    }
+
+    private mentionsMe(comment: CommentInfo): boolean {
+        const { myId, members } = this.read();
+        return !!myId && comment.userId !== myId && mentionedIn(comment.body, members).has(myId);
+    }
+
+    private notifyNew() {
+        const { myId, members, seen } = this.read();
+        if (!members.some((member) => member.id === myId)) return;
+        const unseen = [...this.comments.values()].filter((comment) => comment.id > (seen ?? 0));
+        if (seen !== undefined && unseen.length === 0) return;
+        this.markSeen(Math.max(0, ...unseen.map((comment) => comment.id)));
+        if (seen !== undefined) void this.notify(unseen.filter((comment) => this.mentionsMe(comment)));
+    }
+
+    private async notify(mentions: CommentInfo[]) {
+        if (mentions.length === 0) return;
+        if (mentions.length > 1) {
+            const pick = await showInfo(`jamboree: ${mentions.length} comments mention you`, "Show");
+            if (pick) await vscode.commands.executeCommand("workbench.action.focusCommentsPanel");
+            return;
+        }
+        const [comment] = mentions;
+        const text = comment.body.replace(/\s+/g, " ");
+        const pick = await showInfo(`jamboree: ${this.personOf(comment)?.name ?? "someone"} mentioned you: ${text.length > 120 ? `${text.slice(0, 120)}...` : text}`, "Show");
+        if (pick) await this.reveal(comment);
+    }
+
+    private async reveal(comment: CommentInfo) {
+        const find = () => {
+            const info = this.threads.get(comment.thread);
+            return info && this.comments.has(comment.id) ? this.read().session?.placeOf(info) : undefined;
+        };
+        let place = find();
+        for (let tries = 0; tries < 20 && place === "syncing"; tries++) {
+            await sleep(100);
+            place = find();
+        }
+        try {
+            if (!place || place === "syncing") throw new Error("no place to go");
+            if (this.threads.get(comment.thread)?.resolved) this.showResolved(true);
+            const { start } = place.range;
+            await vscode.window.showTextDocument(place.uri, { selection: new vscode.Range(start, start) });
+            const shown = this.shown.get(comment.thread);
+            if (shown) shown.thread.collapsibleState = vscode.CommentThreadCollapsibleState.Expanded;
+        } catch {
+            showInfo("jamboree: that comment can't be opened right now, it or its file might be gone");
+        }
+    }
+
+    private personOf(comment: CommentInfo): OnlineUser | undefined {
+        return this.read().members.find((member) => member.id === comment.userId) ?? this.people.get(comment.userId);
+    }
+
+    completeMention(document: vscode.TextDocument, position: vscode.Position): vscode.CompletionItem[] {
+        const typed = /(?<![\p{L}\p{N}_])@[^\s@]*$/u.exec(document.lineAt(position).text.slice(0, position.character));
+        const isEditBox = !document.uri.authority && [...this.bubbles.values()].some((bubble) => bubble.mode === vscode.CommentMode.Editing);
+        if (!typed || !this.controller || (document.uri.authority !== this.controller.id && !isEditBox)) return [];
+        const { myId, members } = this.read();
+        return members.filter((member) => member.id !== myId).map((member) => {
+            const item = new vscode.CompletionItem({ label: `@${member.name}`, description: member.avatar ?? undefined }, vscode.CompletionItemKind.User);
+            item.insertText = `@${member.name} `;
+            item.range = new vscode.Range(position.with({ character: typed.index }), position);
+            return item;
+        });
     }
 
     codeMoved(files?: Set<string>) {
@@ -2677,7 +2776,7 @@ class JamComments implements vscode.Disposable {
         for (const id of ids) {
             const info = this.threads.get(id);
             const comments = byThread.get(id);
-            const place = info && comments ? session.placeOf(info) : null;
+            const place = info && comments && (this.showingResolved || !info.resolved) ? session.placeOf(info) : null;
             if (place === "syncing") continue;
             if (info && place?.movedTo) {
                 session.comment({ action: "move", thread: id, was: info.start, ...place.movedTo });
@@ -2686,6 +2785,13 @@ class JamComments implements vscode.Disposable {
             if (info && comments && place) this.drawThread(this.controller, info, comments, place);
             else this.hide(id);
         }
+        this.notifyNew();
+    }
+
+    showResolved(on: boolean) {
+        this.showingResolved = on;
+        void vscode.commands.executeCommand("setContext", "jamboree.showingResolved", on);
+        this.draw();
     }
 
     private hide(id: number) {
@@ -2726,8 +2832,8 @@ class JamComments implements vscode.Disposable {
     }
 
     private bubble(comment: CommentInfo, lostCode?: string): ShownComment {
-        const { myId, isOwner, members } = this.read();
-        const person = members.find((member) => member.id === comment.userId) ?? this.people.get(comment.userId);
+        const { myId, isOwner } = this.read();
+        const person = this.personOf(comment);
         const image = person?.picture ? this.pictureOf(person.picture) : undefined;
         const picture = image && person?.picture ? person.picture : undefined;
         const name = [!image && person?.avatar, person?.name ?? "someone"].filter(Boolean).join(" ");
@@ -2740,6 +2846,10 @@ class JamComments implements vscode.Disposable {
         bubble.picture = picture;
         bubble.timestamp = new Date(comment.at);
         bubble.label = comment.editedAt ? "edited" : undefined;
+        bubble.reactions = [...new Set([...QUICK_REACTIONS, ...comment.reactions.map(([emoji]) => emoji), MORE_REACTIONS])].map((label) => {
+            const from = comment.reactions.filter(([emoji]) => emoji === label);
+            return { label, iconPath: "", count: from.length, authorHasReacted: from.some(([, userId]) => userId === myId) };
+        });
         if (bubble.mode === vscode.CommentMode.Preview) {
             bubble.body = lostCode ? new vscode.MarkdownString().appendText(comment.body).appendCodeblock(lostCode) : comment.body;
         }
@@ -3176,9 +3286,14 @@ export function activate(context: vscode.ExtensionContext) {
     }));
 
     const comments = new JamComments(
-        () => ({ session, myId: identity?.userId, isOwner: isOwner(), members }),
+        () => ({ session, myId: identity?.userId, isOwner: isOwner(), members, seen: current ? commentsSeen()[current.jamId] : undefined }),
         (hash) => picturesFor([hash])[hash],
+        (id) => { if (current) void context.globalState.update(COMMENTS_SEEN_KEY, { ...commentsSeen(), [current.jamId]: id }); },
     );
+
+    function commentsSeen(): Record<string, number> {
+        return context.globalState.get<Record<string, number>>(COMMENTS_SEEN_KEY, {});
+    }
 
     function readUpTo(): number | undefined {
         return current ? context.globalState.get<Record<string, number>>(CHAT_READ_KEY, {})[current.jamId] : undefined;
@@ -4093,6 +4208,9 @@ export function activate(context: vscode.ExtensionContext) {
         badge,
         comments,
         vscode.window.onDidChangeWindowState(readChat),
+        vscode.languages.registerCompletionItemProvider({ scheme: "comment" }, {
+            provideCompletionItems: (document, position) => comments.completeMention(document, position),
+        }, "@"),
         vscode.window.registerFileDecorationProvider({ onDidChangeFileDecorations: filesChanged.event, provideFileDecoration: whoIsIn }),
         { dispose: () => clearInterval(pollJams) },
         vscode.window.registerWebviewViewProvider(SidebarProvider.viewId, sidebar),
@@ -4136,6 +4254,8 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.commands.registerCommand("jamboree.replyToComment", (reply: vscode.CommentReply) => comments.post(reply)),
         vscode.commands.registerCommand("jamboree.resolveComment", (thread: vscode.CommentThread) => comments.resolve(thread, true)),
         vscode.commands.registerCommand("jamboree.reopenComment", (thread: vscode.CommentThread) => comments.resolve(thread, false)),
+        vscode.commands.registerCommand("jamboree.showResolvedComments", () => comments.showResolved(true)),
+        vscode.commands.registerCommand("jamboree.hideResolvedComments", () => comments.showResolved(false)),
         vscode.commands.registerCommand("jamboree.editComment", (comment: ShownComment) => comments.setEditing(comment, true)),
         vscode.commands.registerCommand("jamboree.cancelCommentEdit", (comment: ShownComment) => comments.setEditing(comment, false)),
         vscode.commands.registerCommand("jamboree.saveComment", (comment: ShownComment) => comments.saveEdit(comment)),

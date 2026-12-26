@@ -263,6 +263,12 @@ interface ChatMessage {
     at: number;
 }
 
+interface CommentThreadInfo { id: number; file: string; start: string; end: string; quote: string; resolved: number }
+interface CommentInfo { id: number; thread: number; userId: string; body: string; at: number; editedAt: number | null }
+interface CommentsMessage { threads: CommentThreadInfo[]; comments: CommentInfo[]; people: OnlineUser[]; gone?: number; history?: boolean }
+interface CommentAnchor { file: string; start: string; end: string; quote: string }
+interface CommentPlace { uri: vscode.Uri; range: vscode.Range }
+
 interface MyJam {
     jamId: string;
     name: string;
@@ -579,6 +585,8 @@ interface CursorMarks {
 }
 
 const MAX_CHAT_MESSAGES = 1000;
+const MAX_QUOTE_LENGTH = 2000;
+const COMMENTS_DRAW_MS = 200;
 const CURSOR_SEND_MS = 100;
 const CURSOR_DRAW_MS = 30;
 const CURSOR_LABEL_MS = 2000;
@@ -607,6 +615,10 @@ interface SyncSession extends vscode.Disposable {
     follow(userId: string | null): void;
     chat(body: string): boolean;
     pathOf(uri: vscode.Uri): string | null;
+    comment(change: object): boolean;
+    canComment(uri: vscode.Uri): boolean;
+    anchorAt(uri: vscode.Uri, range: vscode.Range): CommentAnchor | null;
+    placeOf(thread: CommentThreadInfo): CommentPlace | "syncing" | null;
 }
 
 interface SyncHooks {
@@ -621,6 +633,10 @@ interface SyncHooks {
     onFollowing(userId: string | null): void;
     onChat(messages: ChatMessage[], people: OnlineUser[], isHistory: boolean): void;
     onChatRefused(body: string, reason: string): void;
+    onComments(msg: CommentsMessage): void;
+    onCommentRefused(reason: string, body?: string): void;
+    onCodeMoved(files?: Set<string>): void;
+    onTreeChanged(): void;
 }
 
 // #endregion
@@ -762,6 +778,8 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             if (isTreeEntry(entry) && !pathOfId.has(entry.id)) pathOfId.set(entry.id, path);
         }
         if (txn.origin === "remote" && reconciled) void applyRemoteTree(new Map(event.changes.keys), before);
+        for (const id of new Set([...before.keys(), ...pathOfId.keys()])) if (before.get(id) !== pathOfId.get(id)) codeMoved(id);
+        hooks.onTreeChanged();
         drawFriendsSoon();
     });
 
@@ -1329,6 +1347,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             syncing.delete(id);
             mirrors.get(id)?.destroy();
             mirrors.delete(id);
+            codeMoved(id);
             drawFriendsSoon();
         }
     }
@@ -1426,6 +1445,46 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         }, CURSOR_DRAW_MS);
     }
 
+    const movedFiles = new Set<string>();
+    let movedTimer: NodeJS.Timeout | undefined;
+    function codeMoved(id: string) {
+        if (stopped || !reconciled) return;
+        movedFiles.add(id);
+        movedTimer ??= setTimeout(() => {
+            movedTimer = undefined;
+            queueDiskWork(async () => {
+                const files = new Set(movedFiles);
+                movedFiles.clear();
+                if (!stopped) hooks.onCodeMoved(files);
+            });
+        }, COMMENTS_DRAW_MS);
+    }
+
+    function placeOf(thread: CommentThreadInfo): CommentPlace | "syncing" | null {
+        if (syncing.has(thread.file) || mirrors.has(thread.file)) return "syncing";
+        const path = pathOfId.get(thread.file);
+        const uri = path && isOurs(path, thread.file) ? jamUri(path) : null;
+        const start = locate(thread.file, thread.start);
+        const end = locate(thread.file, thread.end);
+        if (!uri || !start || !end) return null;
+        const range = new vscode.Range(start, end);
+        return { uri, range: range.with(range.start.with({ character: 0 })) };
+    }
+
+    function anchorAt(uri: vscode.Uri, range: vscode.Range): CommentAnchor | null {
+        const path = relPath(uri);
+        const entry = path ? entryAt(path) : undefined;
+        if (!path || entry?.kind !== "live" || !isOurs(path, entry.id)) return null;
+        const ytext = (mirrors.get(entry.id) ?? docs.get(entry.id))?.getText("content");
+        if (!ytext) return null;
+        const { start, end } = range;
+        const last = end.line > start.line && end.character === 0 ? end.line - 1 : end.line;
+        const lines = ytext.toString().split(/(\r\n|\r|\n)/);
+        const from = lines.slice(0, start.line * 2).join("").length;
+        const code = lines.slice(start.line * 2, last * 2 + 1).join("");
+        return { file: entry.id, start: encodePosition(ytext, from), end: encodePosition(ytext, from + code.length, -1), quote: code.slice(0, MAX_QUOTE_LENGTH) };
+    }
+
     let followed: { userId: string; file: string | null; opened: boolean; inView: boolean; topLine: number } | null = null;
 
     function follow(userId: string | null) {
@@ -1513,6 +1572,10 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         else if (followed.opened && pathOfId.has(followed.file)) follow(null);
     }
 
+    function encodePosition(ytext: Y.Text, offset: number, assoc = 0): string {
+        return Buffer.from(Y.encodeRelativePosition(Y.createRelativePositionFromTypeIndex(ytext, offset, assoc))).toString("base64");
+    }
+
     function myCursor(): { file: string | null; anchor?: string; head?: string } {
         const editor = vscode.window.activeTextEditor;
         const path = editor ? relPath(editor.document.uri) : null;
@@ -1521,10 +1584,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         const ytext = (mirrors.get(file) ?? docs.get(file))?.getText("content");
         if (!ytext) return { file };
         const text = ytext.toString();
-        const relative = (position: vscode.Position) => {
-            const offset = Math.min(offsetAt(text, position), text.length);
-            return Buffer.from(Y.encodeRelativePosition(Y.createRelativePositionFromTypeIndex(ytext, offset))).toString("base64");
-        };
+        const relative = (position: vscode.Position) => encodePosition(ytext, Math.min(offsetAt(text, position), text.length));
         return { file, anchor: relative(editor.selection.anchor), head: relative(editor.selection.active) };
     }
 
@@ -1575,6 +1635,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
 
             ydoc.on("update", (update: Uint8Array, origin: unknown) => {
                 saveToCache(id);
+                codeMoved(id);
                 if (origin === "remote") return;
                 send({ type: "update", id, update: Buffer.from(update).toString("base64"), source: isEditSource(origin) ? origin : "tool" });
             });
@@ -2209,6 +2270,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
                         await reconcile();
                         await startWatching();
                         sendCursorSoon();
+                        if (!stopped) hooks.onCodeMoved();
                     } catch (err) {
                         console.error("jamboree: couldn't finish syncing", err);
                         showError(`jamboree: something went wrong while syncing "${jam.name}", so changes aren't syncing. Reload the window to try again. (${err})`);
@@ -2248,8 +2310,14 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             return;
         }
 
+        if (msg.type === "comments") {
+            hooks.onComments(msg);
+            return;
+        }
+
         if (msg.type === "error") {
             if (msg.code === "chat_refused") hooks.onChatRefused(msg.body, msg.message);
+            else if (msg.code === "comment_refused") hooks.onCommentRefused(msg.message, msg.body);
             else if (msg.code === "no_such_jam") hooks.onJamGone("deleted", msg.deletedBy);
             else if (msg.code === "not_a_member") hooks.onJamGone(msg.banned ? "banned" : "not_member");
             else if (msg.code === "unauthorized") {
@@ -2332,6 +2400,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         clearInterval(heartbeat);
         clearTimeout(drawTimer);
         clearTimeout(cursorTimer);
+        clearTimeout(movedTimer);
         clearTimeout(rulesTimer);
         hooks.onFiles({});
         if (followed) follow(null);
@@ -2356,6 +2425,17 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             const path = relPath(uri);
             return path && entryAt(path) ? path : null;
         },
+        comment(change) {
+            if (ws.readyState !== WebSocket.OPEN) return false;
+            send({ type: "comment", ...change });
+            return true;
+        },
+        canComment(uri) {
+            const path = relPath(uri);
+            return !!path && entryAt(path)?.kind === "live";
+        },
+        anchorAt,
+        placeOf,
         dispose() {
             shutdown();
             ws.close();
@@ -2482,6 +2562,200 @@ class JamStatusBar implements vscode.Disposable {
         clearInterval(this.ticker);
         this.configListener.dispose();
         this.item.dispose();
+    }
+}
+
+interface CommentsInput {
+    session: SyncSession | null;
+    myId?: string;
+    isOwner: boolean;
+    members: Member[];
+}
+
+interface ShownComment extends vscode.Comment { id: number; picture?: string }
+
+class JamComments implements vscode.Disposable {
+    private controller: vscode.CommentController | undefined;
+    private readyFor: SyncSession | null = null;
+    private openNext = false;
+    private threads = new Map<number, CommentThreadInfo>();
+    private comments = new Map<number, CommentInfo>();
+    private people = new Map<string, OnlineUser>();
+    private readonly shown = new Map<number, { thread: vscode.CommentThread; look: string }>();
+    private readonly bubbles = new Map<number, ShownComment>();
+    private readonly ranges: vscode.CommentingRangeProvider = {
+        provideCommentingRanges: (document) => this.read().session?.canComment(document.uri) ? [new vscode.Range(0, 0, document.lineCount - 1, 0)] : [],
+    };
+
+    constructor(private readonly read: () => CommentsInput, private readonly pictureOf: (hash: string) => string | undefined) { }
+
+    start() {
+        if (!this.controller) {
+            this.controller = vscode.comments.createCommentController("jamboree", "Jamboree");
+            this.controller.options = { prompt: "Reply...", placeHolder: "Write a comment" };
+        }
+        this.controller.commentingRangeProvider = this.ranges;
+    }
+
+    clear() {
+        this.controller?.dispose();
+        this.controller = undefined;
+        for (const map of [this.threads, this.comments, this.people, this.shown, this.bubbles]) map.clear();
+    }
+
+    receive(msg: CommentsMessage) {
+        if (msg.history) {
+            this.threads.clear();
+            this.comments.clear();
+        }
+        for (const person of msg.people) this.people.set(person.id, person);
+        for (const thread of msg.threads) this.threads.set(thread.id, thread);
+        for (const comment of msg.comments) this.comments.set(comment.id, comment);
+        const touched = new Set([...msg.threads.map((thread) => thread.id), ...msg.comments.map((comment) => comment.thread)]);
+        const gone = msg.gone === undefined ? undefined : this.comments.get(msg.gone);
+        if (gone) {
+            touched.add(gone.thread);
+            this.comments.delete(gone.id);
+            this.bubbles.delete(gone.id);
+        }
+        this.draw(touched);
+    }
+
+    codeMoved(files?: Set<string>) {
+        if (!files) this.readyFor = this.read().session;
+        this.draw(files && new Set([...this.threads.values()].filter((thread) => files.has(thread.file)).map((thread) => thread.id)));
+    }
+
+    draw(ids: Set<number> = new Set([...this.threads.keys(), ...this.shown.keys()])) {
+        const { session } = this.read();
+        if (!this.controller || !session || session !== this.readyFor) return;
+        const byThread = new Map<number, CommentInfo[]>();
+        for (const comment of this.comments.values()) {
+            if (!ids.has(comment.thread)) continue;
+            const together = byThread.get(comment.thread);
+            if (together) together.push(comment);
+            else byThread.set(comment.thread, [comment]);
+        }
+        for (const id of ids) {
+            const info = this.threads.get(id);
+            const comments = byThread.get(id);
+            const place = info && comments ? session.placeOf(info) : null;
+            if (place === "syncing") continue;
+            if (info && comments && place) this.drawThread(this.controller, info, comments, place);
+            else this.hide(id);
+        }
+    }
+
+    private hide(id: number) {
+        this.shown.get(id)?.thread.dispose();
+        this.shown.delete(id);
+    }
+
+    private drawThread(controller: vscode.CommentController, info: CommentThreadInfo, comments: CommentInfo[], place: CommentPlace) {
+        const bubbles = comments.map((comment) => this.bubble(comment));
+        const look = JSON.stringify([info.resolved, bubbles], (key, value) => key === "iconPath" ? undefined : value);
+        let shown = this.shown.get(info.id);
+        let open = false;
+        if (!shown && this.openNext && comments[0].userId === this.read().myId) {
+            open = true;
+            this.openNext = false;
+        }
+        if (shown && shown.thread.uri.toString() !== place.uri.toString()) {
+            open = shown.thread.collapsibleState === vscode.CommentThreadCollapsibleState.Expanded;
+            this.hide(info.id);
+            shown = undefined;
+        }
+        if (!shown) {
+            shown = { thread: controller.createCommentThread(place.uri, place.range, bubbles), look: "" };
+            if (open) shown.thread.collapsibleState = vscode.CommentThreadCollapsibleState.Expanded;
+            this.shown.set(info.id, shown);
+        }
+        const { thread } = shown;
+        if (!thread.range?.isEqual(place.range)) thread.range = place.range;
+        if (shown.look === look) return;
+        shown.look = look;
+        thread.comments = bubbles;
+        const state = info.resolved ? "resolved" : "open";
+        if (thread.contextValue === state) return;
+        if (info.resolved) thread.collapsibleState = vscode.CommentThreadCollapsibleState.Collapsed;
+        thread.contextValue = state;
+        thread.state = info.resolved ? vscode.CommentThreadState.Resolved : vscode.CommentThreadState.Unresolved;
+    }
+
+    private bubble(comment: CommentInfo): ShownComment {
+        const { myId, isOwner, members } = this.read();
+        const person = members.find((member) => member.id === comment.userId) ?? this.people.get(comment.userId);
+        const image = person?.picture ? this.pictureOf(person.picture) : undefined;
+        const picture = image && person?.picture ? person.picture : undefined;
+        const name = [!image && person?.avatar, person?.name ?? "someone"].filter(Boolean).join(" ");
+        const mine = comment.userId === myId;
+        const contextValue = [mine && "edit", (mine || isOwner) && "delete"].filter(Boolean).join(" ");
+        const known = this.bubbles.get(comment.id);
+        const bubble: ShownComment = known?.contextValue === contextValue ? known : { id: comment.id, body: comment.body, mode: vscode.CommentMode.Preview, author: { name: "" }, contextValue };
+        this.bubbles.set(comment.id, bubble);
+        if (bubble.author.name !== name || bubble.picture !== picture) bubble.author = { name, iconPath: image ? vscode.Uri.parse(image) : undefined };
+        bubble.picture = picture;
+        bubble.timestamp = new Date(comment.at);
+        bubble.label = comment.editedAt ? "edited" : undefined;
+        if (bubble.mode === vscode.CommentMode.Preview) bubble.body = comment.body;
+        return bubble;
+    }
+
+    private threadId(thread: vscode.CommentThread): number | undefined {
+        return [...this.shown].find(([, shown]) => shown.thread === thread)?.[0];
+    }
+
+    private send(change: object, body?: string): boolean {
+        if (this.read().session?.comment(change)) return true;
+        void this.refused("you're offline, so that didn't go through", body);
+        return false;
+    }
+
+    async refused(reason: string, body?: string) {
+        const pick = await showError(`jamboree: ${reason}`, ...(body ? ["Copy Comment"] : []));
+        if (pick && body) await vscode.env.clipboard.writeText(body);
+    }
+
+    post({ thread, text }: vscode.CommentReply) {
+        const id = this.threadId(thread);
+        if (id !== undefined) {
+            this.send({ action: "add", thread: id, body: text }, text);
+            return;
+        }
+        const { session } = this.read();
+        const anchor = thread.range && session?.anchorAt(thread.uri, thread.range);
+        if (session && !anchor) {
+            void this.refused("that file isn't syncing live, so it can't have comments", text);
+            return;
+        }
+        if (!this.send({ action: "add", ...anchor, body: text }, text)) return;
+        this.openNext = true;
+        thread.dispose();
+    }
+
+    resolve(thread: vscode.CommentThread, resolved: boolean) {
+        const id = this.threadId(thread);
+        if (id !== undefined) this.send({ action: "resolve", thread: id, resolved });
+    }
+
+    setEditing(comment: ShownComment, editing: boolean) {
+        comment.mode = editing ? vscode.CommentMode.Editing : vscode.CommentMode.Preview;
+        const thread = this.comments.get(comment.id)?.thread;
+        if (thread !== undefined) this.draw(new Set([thread]));
+    }
+
+    saveEdit(comment: ShownComment) {
+        const body = String(comment.body);
+        if (this.send({ action: "edit", id: comment.id, body }, body)) this.setEditing(comment, false);
+    }
+
+    async remove(comment: ShownComment) {
+        const pick = await showWarning("Delete this comment?", { modal: true }, "Delete");
+        if (pick) this.send({ action: "delete", id: comment.id });
+    }
+
+    dispose() {
+        this.clear();
     }
 }
 
@@ -2854,6 +3128,11 @@ export function activate(context: vscode.ExtensionContext) {
         serverReachable,
     }));
 
+    const comments = new JamComments(
+        () => ({ session, myId: identity?.userId, isOwner: isOwner(), members }),
+        (hash) => picturesFor([hash])[hash],
+    );
+
     function readUpTo(): number | undefined {
         return current ? context.globalState.get<Record<string, number>>(CHAT_READ_KEY, {})[current.jamId] : undefined;
     }
@@ -2921,6 +3200,19 @@ export function activate(context: vscode.ExtensionContext) {
         await sidebar.addToMessage(`\`${path}:${first}${last > first ? `-${last}` : ""}\``);
     }
 
+    async function addComment() {
+        const editor = vscode.window.activeTextEditor;
+        if (!session) {
+            showInfo("jamboree: you're offline, so you can't comment right now");
+            return;
+        }
+        if (!editor || !session.canComment(editor.document.uri)) {
+            showInfo("jamboree: you can only comment on files that sync live in this jam");
+            return;
+        }
+        await vscode.commands.executeCommand("workbench.action.addComment");
+    }
+
     function whoIsIn(uri: vscode.Uri): vscode.FileDecoration | undefined {
         if (!folder) return;
         const here = members.filter((m) => files[m.id] && vscode.Uri.joinPath(folder.uri, files[m.id]).toString() === uri.toString());
@@ -2937,6 +3229,8 @@ export function activate(context: vscode.ExtensionContext) {
         sidebar.update();
         statusBar.refresh();
         showBadge();
+        if (current) comments.draw();
+        else comments.clear();
         void vscode.commands.executeCommand("setContext", "jamboree.inJam", current !== null);
         void vscode.commands.executeCommand("setContext", "jamboree.isOwner", isOwner());
         void vscode.commands.executeCommand("setContext", "jamboree.locked", !!current?.locked);
@@ -3033,6 +3327,7 @@ export function activate(context: vscode.ExtensionContext) {
             chat = [];
             chatPeople = {};
             sidebar.showChat();
+            comments.clear();
         }
         current = binding;
         connection = "connecting";
@@ -3124,6 +3419,7 @@ export function activate(context: vscode.ExtensionContext) {
                     retrySoon(binding);
                 }
                 changed();
+                comments.start();
             },
             onPresence: (users, everyone, jam) => {
                 if (current !== binding) return;
@@ -3160,6 +3456,10 @@ export function activate(context: vscode.ExtensionContext) {
                 readChat();
             },
             onChatRefused: (body, reason) => sidebar.chatRefused(body, reason),
+            onComments: (msg) => { if (current === binding) comments.receive(msg); },
+            onCommentRefused: (reason, body) => void comments.refused(reason, body),
+            onCodeMoved: (files) => { if (current === binding) comments.codeMoved(files); },
+            onTreeChanged: () => { if (current === binding && connection === "connected") comments.start(); },
         });
     }
 
@@ -3744,6 +4044,7 @@ export function activate(context: vscode.ExtensionContext) {
         statusBar,
         filesChanged,
         badge,
+        comments,
         vscode.window.onDidChangeWindowState(readChat),
         vscode.window.registerFileDecorationProvider({ onDidChangeFileDecorations: filesChanged.event, provideFileDecoration: whoIsIn }),
         { dispose: () => clearInterval(pollJams) },
@@ -3783,6 +4084,15 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.commands.registerCommand("jamboree.leaveJam", leaveJam),
         vscode.commands.registerCommand("jamboree.followMember", followMember),
         vscode.commands.registerCommand("jamboree.sendToChat", sendToChat),
+        vscode.commands.registerCommand("jamboree.addComment", addComment),
+        vscode.commands.registerCommand("jamboree.postComment", (reply: vscode.CommentReply) => comments.post(reply)),
+        vscode.commands.registerCommand("jamboree.replyToComment", (reply: vscode.CommentReply) => comments.post(reply)),
+        vscode.commands.registerCommand("jamboree.resolveComment", (thread: vscode.CommentThread) => comments.resolve(thread, true)),
+        vscode.commands.registerCommand("jamboree.reopenComment", (thread: vscode.CommentThread) => comments.resolve(thread, false)),
+        vscode.commands.registerCommand("jamboree.editComment", (comment: ShownComment) => comments.setEditing(comment, true)),
+        vscode.commands.registerCommand("jamboree.cancelCommentEdit", (comment: ShownComment) => comments.setEditing(comment, false)),
+        vscode.commands.registerCommand("jamboree.saveComment", (comment: ShownComment) => comments.saveEdit(comment)),
+        vscode.commands.registerCommand("jamboree.deleteComment", (comment: ShownComment) => comments.remove(comment)),
         vscode.commands.registerCommand("jamboree.manageMembers", () => manageMembers()),
         vscode.commands.registerCommand("jamboree.renameJam", renameJam),
         vscode.commands.registerCommand("jamboree.deleteJam", deleteJam),

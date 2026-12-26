@@ -121,6 +121,58 @@
                 "category": "Jamboree"
             },
             {
+                "command": "jamboree.addComment",
+                "title": "Add Comment",
+                "category": "Jamboree"
+            },
+            {
+                "command": "jamboree.postComment",
+                "title": "Comment",
+                "category": "Jamboree",
+                "enablement": "!commentIsEmpty"
+            },
+            {
+                "command": "jamboree.replyToComment",
+                "title": "Reply",
+                "category": "Jamboree",
+                "enablement": "!commentIsEmpty"
+            },
+            {
+                "command": "jamboree.resolveComment",
+                "title": "Resolve",
+                "category": "Jamboree",
+                "icon": "$(check)"
+            },
+            {
+                "command": "jamboree.reopenComment",
+                "title": "Reopen",
+                "category": "Jamboree",
+                "icon": "$(issue-reopened)"
+            },
+            {
+                "command": "jamboree.editComment",
+                "title": "Edit",
+                "category": "Jamboree",
+                "icon": "$(edit)"
+            },
+            {
+                "command": "jamboree.deleteComment",
+                "title": "Delete",
+                "category": "Jamboree",
+                "icon": "$(trash)"
+            },
+            {
+                "command": "jamboree.saveComment",
+                "title": "Save",
+                "category": "Jamboree",
+                "enablement": "!commentIsEmpty"
+            },
+            {
+                "command": "jamboree.cancelCommentEdit",
+                "title": "Cancel",
+                "category": "Jamboree"
+            },
+            {
                 "command": "jamboree.manageMembers",
                 "title": "Manage Members",
                 "category": "Jamboree"
@@ -247,6 +299,11 @@
                     "command": "jamboree.sendToChat",
                     "when": "jamboree.inJam && editorHasSelection",
                     "group": "9_jamboree"
+                },
+                {
+                    "command": "jamboree.addComment",
+                    "when": "jamboree.inJam",
+                    "group": "9_jamboree"
                 }
             ],
             "commandPalette": [
@@ -265,6 +322,42 @@
                 {
                     "command": "jamboree.sendToChat",
                     "when": "jamboree.inJam && editorIsOpen"
+                },
+                {
+                    "command": "jamboree.addComment",
+                    "when": "jamboree.inJam && editorIsOpen"
+                },
+                {
+                    "command": "jamboree.postComment",
+                    "when": "false"
+                },
+                {
+                    "command": "jamboree.replyToComment",
+                    "when": "false"
+                },
+                {
+                    "command": "jamboree.resolveComment",
+                    "when": "false"
+                },
+                {
+                    "command": "jamboree.reopenComment",
+                    "when": "false"
+                },
+                {
+                    "command": "jamboree.editComment",
+                    "when": "false"
+                },
+                {
+                    "command": "jamboree.deleteComment",
+                    "when": "false"
+                },
+                {
+                    "command": "jamboree.saveComment",
+                    "when": "false"
+                },
+                {
+                    "command": "jamboree.cancelCommentEdit",
+                    "when": "false"
                 },
                 {
                     "command": "jamboree.manageMembers",
@@ -309,6 +402,54 @@
                 {
                     "command": "jamboree.signOut",
                     "when": "jamboree.githubLinked"
+                }
+            ],
+            "comments/commentThread/context": [
+                {
+                    "command": "jamboree.postComment",
+                    "when": "commentController == jamboree && commentThreadIsEmpty",
+                    "group": "inline"
+                },
+                {
+                    "command": "jamboree.replyToComment",
+                    "when": "commentController == jamboree && !commentThreadIsEmpty",
+                    "group": "inline"
+                }
+            ],
+            "comments/commentThread/title": [
+                {
+                    "command": "jamboree.resolveComment",
+                    "when": "commentController == jamboree && commentThread == open",
+                    "group": "navigation"
+                },
+                {
+                    "command": "jamboree.reopenComment",
+                    "when": "commentController == jamboree && commentThread == resolved",
+                    "group": "navigation"
+                }
+            ],
+            "comments/comment/title": [
+                {
+                    "command": "jamboree.editComment",
+                    "when": "commentController == jamboree && comment =~ /edit/",
+                    "group": "inline@1"
+                },
+                {
+                    "command": "jamboree.deleteComment",
+                    "when": "commentController == jamboree && comment =~ /delete/",
+                    "group": "inline@2"
+                }
+            ],
+            "comments/comment/context": [
+                {
+                    "command": "jamboree.saveComment",
+                    "when": "commentController == jamboree",
+                    "group": "inline@1"
+                },
+                {
+                    "command": "jamboree.cancelCommentEdit",
+                    "when": "commentController == jamboree",
+                    "group": "inline@2"
                 }
             ]
         },

@@ -237,6 +237,34 @@ db.exec(`
 `);
 db.exec("CREATE INDEX IF NOT EXISTS chat_by_jam ON chat (jam_id, id)");
 
+db.exec(`
+    CREATE TABLE IF NOT EXISTS comment_threads (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        jam_id TEXT NOT NULL REFERENCES jams(id),
+        file_id TEXT NOT NULL,
+        user_id TEXT NOT NULL REFERENCES users(id),
+        start_at TEXT NOT NULL,
+        end_at TEXT NOT NULL,
+        quote TEXT NOT NULL,
+        resolved INTEGER NOT NULL DEFAULT 0
+    )
+`);
+db.exec("CREATE INDEX IF NOT EXISTS comment_threads_by_jam ON comment_threads (jam_id)");
+
+db.exec(`
+    CREATE TABLE IF NOT EXISTS comments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        jam_id TEXT NOT NULL REFERENCES jams(id),
+        thread_id INTEGER NOT NULL REFERENCES comment_threads(id),
+        user_id TEXT NOT NULL REFERENCES users(id),
+        body TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        edited_at INTEGER
+    )
+`);
+db.exec("CREATE INDEX IF NOT EXISTS comments_by_jam ON comments (jam_id)");
+db.exec("CREATE INDEX IF NOT EXISTS comments_by_thread ON comments (thread_id)");
+
 db.pragma(`user_version = ${DB_VERSION}`);
 
 const COLORS = ["#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#d19a66"];
@@ -467,6 +495,8 @@ const mergeUsers = db.transaction((fromId: string, intoId: string) => {
     db.prepare("DELETE FROM members WHERE user_id = ? AND jam_id IN (SELECT jam_id FROM bans WHERE user_id = ?)").run(intoId, intoId);
     db.prepare("UPDATE edit_log SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
     db.prepare("UPDATE chat SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
+    db.prepare("UPDATE comment_threads SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
+    db.prepare("UPDATE comments SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
     db.prepare("UPDATE sessions SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
     db.prepare("UPDATE clients SET user_id = ? WHERE user_id = ?").run(intoId, fromId);
     for (const room of rooms.values()) {
@@ -671,7 +701,7 @@ const deleteJam = db.transaction((jamId: string) => {
     for (const { hash } of versionHashes.all(jamId) as { hash: string }[]) {
         if (deleteLastBlob.run(hash).changes === 0) decrementBlob.run(hash);
     }
-    for (const table of ["trees", "live_docs", "snapshots", "snapshot_versions", "edit_log", "clients", "checkpoints", "chat", "bans", "members"]) {
+    for (const table of ["trees", "live_docs", "snapshots", "snapshot_versions", "edit_log", "clients", "checkpoints", "chat", "comments", "comment_threads", "bans", "members"]) {
         db.prepare(`DELETE FROM ${table} WHERE jam_id = ?`).run(jamId);
     }
     db.prepare("DELETE FROM jams WHERE id = ?").run(jamId);
@@ -997,11 +1027,127 @@ function announceDeleted(jamId: string, room: JamRoom, userId: string, path: str
 function whyCantChat(jamId: string, userId: string, body: unknown): string | null {
     if (typeof body !== "string" || !body.trim()) return "that message is empty";
     if (body.length > MAX_CHAT_LENGTH) return `messages can be at most ${MAX_CHAT_LENGTH} characters`;
+    return whyTooFast(jamId, userId);
+}
+
+function whyTooFast(jamId: string, userId: string): string | null {
     const now = Date.now();
     const key = `${jamId} ${userId}`;
     const recent = (chatTimes.get(key) ?? []).filter((at) => now - at < CHAT_BURST_MS);
     if (recent.length >= CHAT_BURST) return "you're sending messages too fast, wait a few seconds";
     chatTimes.set(key, [...recent, now]);
+    return null;
+}
+
+const MAX_QUOTE_LENGTH = 2000;
+const MAX_COMMENT_BYTES = 2 * 1024 * 1024;
+const MAX_COMMENT_BYTES_EACH = 256 * 1024;
+const COMMENT_OVERHEAD_BYTES = 200;
+
+const THREAD_COLUMNS = "id, file_id AS file, start_at AS start, end_at AS end, quote, resolved";
+const COMMENT_COLUMNS = "id, thread_id AS thread, user_id AS userId, body, created_at AS at, edited_at AS editedAt";
+const threadsOf = db.prepare(`SELECT ${THREAD_COLUMNS} FROM comment_threads WHERE jam_id = ? ORDER BY id`);
+const commentsOf = db.prepare(`SELECT ${COMMENT_COLUMNS} FROM comments WHERE jam_id = ? ORDER BY id`);
+const commentersOf = db.prepare("SELECT id, name, color, avatar, picture FROM users WHERE id IN (SELECT user_id FROM comments WHERE jam_id = ?)");
+const getThread = db.prepare(`SELECT ${THREAD_COLUMNS} FROM comment_threads WHERE jam_id = ? AND id = ?`);
+const getComment = db.prepare(`SELECT ${COMMENT_COLUMNS} FROM comments WHERE jam_id = ? AND id = ?`);
+const insertThread = db.prepare("INSERT INTO comment_threads (jam_id, file_id, user_id, start_at, end_at, quote) VALUES (?, ?, ?, ?, ?, ?)");
+const insertComment = db.prepare("INSERT INTO comments (jam_id, thread_id, user_id, body, created_at) VALUES (?, ?, ?, ?, ?)");
+const editComment = db.prepare("UPDATE comments SET body = ?, edited_at = ? WHERE id = ?");
+const removeComment = db.prepare("DELETE FROM comments WHERE id = ?");
+const removeEmptyThread = db.prepare("DELETE FROM comment_threads WHERE id = ? AND NOT EXISTS (SELECT 1 FROM comments WHERE thread_id = comment_threads.id)");
+const resolveThread = db.prepare("UPDATE comment_threads SET resolved = ? WHERE id = ?");
+const commentBytes = db.prepare(`
+    SELECT COALESCE(SUM(bytes), 0) AS everyone, COALESCE(SUM(CASE WHEN user_id = ? THEN bytes END), 0) AS mine FROM (
+        SELECT user_id, LENGTH(CAST(body AS BLOB)) + ${COMMENT_OVERHEAD_BYTES} AS bytes FROM comments WHERE jam_id = ?
+        UNION ALL
+        SELECT user_id, LENGTH(CAST(quote AS BLOB)) + ${COMMENT_OVERHEAD_BYTES} AS bytes FROM comment_threads WHERE jam_id = ?
+    )
+`);
+
+interface CommentThread { id: number; file: string; start: string; end: string; quote: string; resolved: number };
+interface Comment { id: number; thread: number; userId: string; body: string; at: number; editedAt: number | null };
+
+const startThread = db.transaction((jamId: string, userId: string, thread: Omit<CommentThread, "id" | "resolved">, body: string) => {
+    const id = Number(insertThread.run(jamId, thread.file, userId, thread.start, thread.end, thread.quote).lastInsertRowid);
+    return { id, comment: Number(insertComment.run(jamId, id, userId, body, Date.now()).lastInsertRowid) };
+});
+
+const deleteComment = db.transaction((comment: Comment) => {
+    removeComment.run(comment.id);
+    removeEmptyThread.run(comment.thread);
+});
+
+function withoutControlCharacters(text: string): string {
+    return text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+}
+
+function whyNoRoom(jamId: string, userId: string, text: string): string | null {
+    const used = commentBytes.get(userId, jamId, jamId) as { everyone: number; mine: number };
+    const adding = Buffer.byteLength(text);
+    if (used.mine + adding > MAX_COMMENT_BYTES_EACH) return "you have too many comments in this jam, delete some old ones first";
+    if (used.everyone + adding > MAX_COMMENT_BYTES) return "this jam has too many comments, delete some old ones first";
+    return null;
+}
+
+function changeComments(jamId: string, room: JamRoom, user: User, msg: any): string | null {
+    const tell = (change: { threads?: unknown[]; comments?: unknown[]; gone?: number }) => {
+        const out = JSON.stringify({ type: "comments", threads: [], comments: [], people: [publicProfile(user)], ...change });
+        for (const p of room.peers) p.send(out);
+    };
+    const thread = Number.isSafeInteger(msg.thread) ? getThread.get(jamId, msg.thread) as CommentThread | undefined : undefined;
+    const comment = Number.isSafeInteger(msg.id) ? getComment.get(jamId, msg.id) as Comment | undefined : undefined;
+
+    if (msg.action === "resolve") {
+        if (!thread) return "that comment was deleted";
+        const refused = whyTooFast(jamId, user.id);
+        if (refused) return refused;
+        resolveThread.run(Number(!!msg.resolved), thread.id);
+        tell({ threads: [getThread.get(jamId, thread.id)] });
+        return null;
+    }
+
+    if (msg.action === "delete") {
+        if (!comment) return "that comment was already deleted";
+        const role = (membershipOf.get(jamId, user.id) as { role: string } | undefined)?.role;
+        if (comment.userId !== user.id && role !== "owner") return "you can only delete your own comments";
+        deleteComment(comment);
+        tell({ gone: comment.id });
+        return null;
+    }
+
+    if (msg.action !== "add" && msg.action !== "edit") return "that isn't something you can do to a comment";
+    const body = typeof msg.body === "string" ? withoutControlCharacters(msg.body).trim() : msg.body;
+    const refused = whyCantChat(jamId, user.id, body);
+    if (refused) return refused;
+
+    if (msg.action === "edit") {
+        if (!comment) return "that comment was deleted";
+        if (comment.userId !== user.id) return "you can only edit your own comments";
+        const full = Buffer.byteLength(body) > Buffer.byteLength(comment.body) ? whyNoRoom(jamId, user.id, body) : null;
+        if (full) return full;
+        editComment.run(body, Date.now(), comment.id);
+        tell({ comments: [getComment.get(jamId, comment.id)] });
+        return null;
+    }
+
+    if (msg.thread !== undefined) {
+        if (!thread) return "that comment was deleted";
+        const full = whyNoRoom(jamId, user.id, body);
+        if (full) return full;
+        const { lastInsertRowid } = insertComment.run(jamId, thread.id, user.id, body, Date.now());
+        tell({ comments: [getComment.get(jamId, lastInsertRowid)] });
+        return null;
+    }
+
+    const located = [msg.start, msg.end].every((position) => typeof position === "string" && RELATIVE_POSITION.test(position));
+    if (!located || typeof msg.quote !== "string" || msg.quote.length > MAX_QUOTE_LENGTH) return "that comment isn't attached to any code";
+    if (typeof msg.file !== "string" || room.files.get(msg.file)?.kind !== "live") return "that file isn't in this jam anymore";
+    const quote = withoutControlCharacters(msg.quote);
+    const full = whyNoRoom(jamId, user.id, body + quote);
+    if (full) return full;
+    const added = startThread(jamId, user.id, { file: msg.file, start: msg.start, end: msg.end, quote }, body);
+    tell({ threads: [getThread.get(jamId, added.id)], comments: [getComment.get(jamId, added.comment)] });
     return null;
 }
 
@@ -1689,6 +1835,7 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
             ws.send(JSON.stringify({ type: "snapshot", id, ...info }));
         }
         ws.send(JSON.stringify({ type: "chat", messages: chatHistory(jam.id), people: chattersOf.all(jam.id), history: true }));
+        ws.send(JSON.stringify({ type: "comments", threads: threadsOf.all(jam.id), comments: commentsOf.all(jam.id), people: commentersOf.all(jam.id), history: true }));
         ws.send(JSON.stringify({ type: "synced" }));
         broadcastPresence(jam.id);
         broadcastCursors(jam.id);
@@ -1717,6 +1864,12 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
         const refused = whyCantChat(jamId, me.id, msg.body);
         if (refused) ws.send(JSON.stringify({ type: "error", code: "chat_refused", message: refused, body: String(msg.body).slice(0, MAX_CHAT_LENGTH) }));
         else postChat(jamId, me.id, msg.body.trim());
+        return;
+    }
+
+    if (msg.type === "comment") {
+        const refused = changeComments(jamId, room, me, msg);
+        if (refused) ws.send(JSON.stringify({ type: "error", code: "comment_refused", message: refused, body: typeof msg.body === "string" ? msg.body.slice(0, MAX_CHAT_LENGTH) : undefined }));
         return;
     }
 

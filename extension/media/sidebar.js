@@ -254,7 +254,7 @@
                 <div class="person">
                     ${avatar(who, "sm")}
                     <span class="person-name">${esc(who.name)}</span>
-                    <span class="person-about muted small">${plural(person.files.length, "file")}</span>
+                    <span class="missed-about muted small">${plural(person.files.length, "file")}</span>
                     <span class="missed-lines small">${renderLines(total(person, "added"), total(person, "removed"))}</span>
                 </div>
                 <ul class="missed-files">${files.map(file).join("")}</ul>

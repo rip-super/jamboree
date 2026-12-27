@@ -224,6 +224,7 @@ db.exec(`
 
 db.exec("CREATE INDEX IF NOT EXISTS edit_log_by_doc ON edit_log (jam_id, doc_id, seq)");
 db.exec("CREATE INDEX IF NOT EXISTS edit_log_by_time ON edit_log (jam_id, ts)");
+db.exec("CREATE INDEX IF NOT EXISTS edit_log_by_jam ON edit_log (jam_id, seq)");
 
 db.exec(`
     CREATE TABLE IF NOT EXISTS chat (
@@ -587,6 +588,13 @@ function flushLog() {
     if (logQueue.length === 0) return;
     writeLog(logQueue);
     logQueue.length = 0;
+}
+
+const lastSeqOf = db.prepare("SELECT MAX(seq) AS seq FROM edit_log WHERE jam_id = ?");
+
+function latestSeq(jamId: string): number {
+    flushLog();
+    return (lastSeqOf.get(jamId) as { seq: number | null }).seq ?? 0;
 }
 
 function every(ms: number, work: () => void) {
@@ -1689,6 +1697,46 @@ app.get("/jams/:id/files/:fileId/replay", (c) => {
     return c.json({ fileId, ...replay(jamId, fileId, seq) });
 });
 
+const MAX_LOG_ROWS = 5000;
+const MAX_LOG_BYTES = 4 * 1024 * 1024;
+interface LogRow { seq: number; file: string; user: string | null; kind: string; source: string | null; path: string | null; meta: string | null; payload: Buffer | null };
+const logAfter = db.prepare(`
+    SELECT seq, doc_id AS file, user_id AS user, kind, source, path, client_meta AS meta, payload
+    FROM edit_log
+    WHERE jam_id = ? AND seq > ? AND kind != 'tree' AND ts >= (SELECT joined_at FROM members WHERE jam_id = ? AND user_id = ?)
+    ORDER BY seq
+`);
+
+app.get("/jams/:id/log", (c) => {
+    const user = userFromRequest(c);
+    if (!user) return c.json({ error: "invalid token" }, 401);
+    const jamId = c.req.param("id");
+    if (!membershipOf.get(jamId, user.id)) return c.json({ error: "no such jam" }, 404);
+    const after = Number(c.req.query("after"));
+    if (!Number.isSafeInteger(after) || after < 0) return c.json({ error: "after must be a whole number" }, 400);
+    flushLog();
+
+    const rows = [];
+    const authors = new Set<string>();
+    let bytes = 0;
+    let more = false;
+    for (const { meta, payload, ...row } of logAfter.iterate(jamId, after, jamId, user.id) as Iterable<LogRow>) {
+        if (rows.length >= MAX_LOG_ROWS || bytes >= MAX_LOG_BYTES) {
+            more = true;
+            break;
+        }
+        bytes += payload?.length ?? 0;
+        if (row.user) authors.add(row.user);
+        rows.push({
+            ...row,
+            from: row.kind === "rename" && meta ? JSON.parse(meta).from : undefined,
+            update: row.kind === "update" ? payload?.toString("base64") : undefined,
+        });
+    }
+    const people = [...authors].map((id) => getUserById.get(id) as User | undefined).filter((person) => !!person).map(publicProfile);
+    return c.json({ rows, people, more });
+});
+
 const SHA256 = /^[0-9a-f]{64}$/;
 const LOCKFILES = new Set([
     "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb",
@@ -1818,7 +1866,8 @@ function sendError(ws: WSContext, code: string, message: string) {
 
 function handleMessage(msg: any, raw: unknown, ws: WSContext) {
     if (msg.type === "ping") {
-        ws.send(JSON.stringify({ type: "pong" }));
+        const jamId = connectionJam.get(ws);
+        ws.send(JSON.stringify({ type: "pong", seq: jamId ? latestSeq(jamId) : undefined }));
         return;
     }
 
@@ -1895,7 +1944,7 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
         }
         ws.send(JSON.stringify({ type: "chat", messages: chatHistory(jam.id), people: chattersOf.all(jam.id), history: true }));
         ws.send(JSON.stringify({ type: "comments", threads: threadsOf.all(jam.id), comments: (commentsOf.all(jam.id) as Comment[]).map(forClient), people: commentersOf.all(jam.id), history: true }));
-        ws.send(JSON.stringify({ type: "synced" }));
+        ws.send(JSON.stringify({ type: "synced", seq: latestSeq(jam.id) }));
         broadcastPresence(jam.id);
         broadcastCursors(jam.id);
         return;

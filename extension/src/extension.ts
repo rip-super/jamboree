@@ -10,6 +10,7 @@ import * as os from "node:os";
 import { minimatch } from "minimatch";
 import ignoreLib, { type Ignore } from "ignore";
 import emojiWords from "emojilib";
+import { whatChanged, type LogRow, type PersonChanges } from "./history";
 
 const DEFAULT_SERVER_URL = "https://jamboree-api.sahildash.dev";
 const JOIN_PAGE_URL = "https://jamboree.sahildash.dev/join";
@@ -34,12 +35,15 @@ const TOKEN_KEY = "jamboree.token";
 const BINDINGS_KEY = "jamboree.bindings";
 const CHAT_READ_KEY = "jamboree.chatRead";
 const COMMENTS_SEEN_KEY = "jamboree.commentsSeen";
+const LOG_SEEN_KEY = "jamboree.logSeen";
+const MISSED_KEY = "jamboree.missed";
 
 const SNAPSHOT_SIZE_LIMIT = 2 * 1024 * 1024;
 const SNAPSHOT_SETTLE_MS = 1500;
 const SHA256 = /^[0-9a-f]{64}$/;
 const gzipAsync = promisify(gzip);
 const HEARTBEAT_MS = 30_000;
+const AWAY_MS = 10 * 60_000;
 
 const PROTOCOL_VERSION = 6;
 const ROLE_CHANGED = 4002;
@@ -620,6 +624,8 @@ function sleep(ms: number): Promise<void> {
     return new Promise((done) => setTimeout(done, ms));
 }
 
+interface Missed { after: number; upTo: number; leftAt: number; backAt: number; changes: PersonChanges[]; people: OnlineUser[] }
+
 interface SyncSession extends vscode.Disposable {
     undo(editor: vscode.TextEditor, redo: boolean): Promise<boolean>;
     follow(userId: string | null): void;
@@ -647,6 +653,7 @@ interface SyncHooks {
     onCommentRefused(reason: string, body?: string): void;
     onCodeMoved(files?: Set<string>): void;
     onTreeChanged(): void;
+    onMissed(missed: Missed): void;
 }
 
 // #endregion
@@ -766,6 +773,36 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         awaitingPong = Object.keys(liveBaseline).filter((path) => liveBaseline[path].unconfirmed);
         send({ type: "ping" });
     }, HEARTBEAT_MS);
+
+    let caughtUp = false;
+    function markSeen(seq: number) {
+        const all = context.globalState.get<Record<string, unknown>>(LOG_SEEN_KEY, {});
+        void context.globalState.update(LOG_SEEN_KEY, { ...all, [jam.jamId]: { seq, at: Date.now() } });
+    }
+
+    async function catchUp(seq: number, before: Map<string, Uint8Array>) {
+        const seen = context.globalState.get<Record<string, { seq: number; at: number }>>(LOG_SEEN_KEY, {})[jam.jamId];
+        if (seen && seq > seen.seq && Date.now() - seen.at >= AWAY_MS) {
+            const rows: LogRow[] = [];
+            const people = new Map<string, OnlineUser>();
+            for (let after = seen.seq, more = true; more && after < seq; after = rows.at(-1)?.seq ?? seq) {
+                const res = await fetch(`${serverUrl()}/jams/${jam.jamId}/log?after=${after}`, {
+                    headers: { authorization: `Bearer ${token}` },
+                    signal: AbortSignal.timeout(60_000),
+                });
+                if (!res.ok) throw new Error(`the server said ${res.status}`);
+                const page = await res.json() as { rows: LogRow[]; people: OnlineUser[]; more: boolean };
+                rows.push(...page.rows);
+                for (const person of page.people) people.set(person.id, person);
+                more = page.more;
+            }
+            if (stopped) return;
+            const changes = whatChanged(rows.filter((row) => row.seq <= seq), before);
+            hooks.onMissed({ after: seen.seq, upTo: seq, leftAt: seen.at, backAt: Date.now(), changes, people: [...people.values()] });
+        }
+        caughtUp = true;
+        markSeen(seq);
+    }
 
     function entryAt(path: string): TreeEntry | undefined {
         const entry = paths.get(path);
@@ -2300,6 +2337,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         if (msg.type === "pong") {
             answered = true;
             confirmBaseline();
+            if (caughtUp && typeof msg.seq === "number") markSeen(msg.seq);
             return;
         }
 
@@ -2307,6 +2345,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             hooks.onConnection("connected");
             if (!reconciled) {
                 reconciled = true;
+                if (typeof msg.seq === "number") catchUp(msg.seq, new Map(cache)).catch((err) => console.error("jamboree: couldn't work out what you missed", err));
                 queueDiskWork(async () => {
                     try {
                         await reconcile();
@@ -3622,6 +3661,12 @@ export function activate(context: vscode.ExtensionContext) {
             onCommentRefused: (reason, body) => void comments.refused(reason, body),
             onCodeMoved: (files) => { if (current === binding) comments.codeMoved(files); },
             onTreeChanged: () => { if (current === binding && connection === "connected") comments.start(); },
+            onMissed: (missed) => {
+                const changes = missed.changes.filter((person) => person.id !== me.userId);
+                if (changes.length === 0) return;
+                const all = context.globalState.get<Record<string, Missed>>(MISSED_KEY, {});
+                void context.globalState.update(MISSED_KEY, { ...all, [binding.jamId]: { ...missed, changes } });
+            },
         });
     }
 

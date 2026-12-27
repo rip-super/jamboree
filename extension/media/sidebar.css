@@ -263,6 +263,57 @@ code,
     opacity: 0.45;
 }
 
+.missed-files {
+    list-style: none;
+    margin: 0;
+    padding: 0 0 0 30px;
+}
+
+.missed-file {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    padding: 1px 0;
+}
+
+.missed-name {
+    flex: 0 1 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.missed-name.is-deleted {
+    text-decoration: line-through;
+}
+
+.missed-about {
+    flex: 1 9999 0;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.missed-lines {
+    flex: none;
+    margin-left: auto;
+    color: var(--vscode-descriptionForeground);
+    font-variant-numeric: tabular-nums;
+}
+
+.missed-more {
+    margin-left: 30px;
+}
+
+.lines-added {
+    color: var(--vscode-gitDecoration-addedResourceForeground, #81b88b);
+}
+
+.lines-removed {
+    color: var(--vscode-gitDecoration-deletedResourceForeground, #c74e39);
+}
+
 .invite {
     display: flex;
     align-items: center;

@@ -116,6 +116,11 @@
                 "category": "Jamboree"
             },
             {
+                "command": "jamboree.showMissed",
+                "title": "Show What I Missed",
+                "category": "Jamboree"
+            },
+            {
                 "command": "jamboree.sendToChat",
                 "title": "Send Selection to Chat",
                 "category": "Jamboree"
@@ -329,6 +334,10 @@
                 },
                 {
                     "command": "jamboree.followMember",
+                    "when": "jamboree.inJam"
+                },
+                {
+                    "command": "jamboree.showMissed",
                     "when": "jamboree.inJam"
                 },
                 {

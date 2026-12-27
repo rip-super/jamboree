@@ -14,6 +14,8 @@
     let joining = false;
     /** @type {Record<string, string>} */
     const drafts = {};
+    /** @type {Set<string>} */
+    const showingAllFiles = new Set();
     const saved = vscode.getState() ?? {};
     let tab = saved.tab === "chat" ? "chat" : "jam";
     /** @type {{ messages: any[], people: Record<string, any>, unread: number }} */
@@ -217,6 +219,60 @@
                 ? `Signed in with GitHub as @${esc(me.github)}. <button class="btn-link" data-action="signOut">Sign out</button>`
                 : `Guest profiles live in this VS Code install. Reinstall or wipe it and this profile is gone. <button class="btn-link" data-action="signInWithGitHub">Sign in with GitHub</button> to keep it.`}</p>
             </form>
+        </section>`;
+    }
+
+    const plural = (/** @type {number} */ count, /** @type {string} */ thing) => `${count} ${thing}${count === 1 ? "" : "s"}`;
+
+    const MISSED_FILES = 5;
+
+    function renderLines(/** @type {number} */ added, /** @type {number} */ removed) {
+        return [added && `<span class="lines-added">+${added}</span>`, removed && `<span class="lines-removed">−${removed}</span>`].filter(Boolean).join(" ");
+    }
+
+    function renderMissed() {
+        const { away, changes, people, messages, comments, mentions } = state.missed;
+        const file = (/** @type {any} */ f) => {
+            const parts = f.path.split("/");
+            const name = parts.pop();
+            const about = f.was ? `was ${f.was}` : parts.join("/");
+            const label = f.state === "changed" ? "" : f.state === "created" ? "new" : "deleted";
+            return `
+            <li class="missed-file" title="${esc(f.path)}">
+                <span class="missed-name${f.state === "deleted" ? " is-deleted" : ""}">${esc(name)}</span>
+                <span class="missed-about muted small">${esc(about)}</span>
+                <span class="missed-lines small">${[label, renderLines(f.added, f.removed)].filter(Boolean).join(" ") || (f.was ? "renamed" : "updated")}</span>
+            </li>`;
+        };
+        const total = (/** @type {any} */ person, /** @type {"added" | "removed"} */ key) => person.files.reduce((/** @type {number} */ sum, /** @type {any} */ f) => sum + f[key], 0);
+        const list = changes.map((/** @type {any} */ person) => {
+            const who = people.find((/** @type {any} */ u) => u.id === person.id) ?? { name: "Someone", color: state.colors[0], avatar: null };
+            const files = showingAllFiles.has(person.id) ? person.files : person.files.slice(0, MISSED_FILES);
+            const hidden = person.files.length - files.length;
+            return `
+            <div>
+                <div class="person">
+                    ${avatar(who, "sm")}
+                    <span class="person-name">${esc(who.name)}</span>
+                    <span class="person-about muted small">${plural(person.files.length, "file")}</span>
+                    <span class="missed-lines small">${renderLines(total(person, "added"), total(person, "removed"))}</span>
+                </div>
+                <ul class="missed-files">${files.map(file).join("")}</ul>
+                ${hidden ? `<button class="btn-link small missed-more" data-action="showAllFiles" data-user="${esc(person.id)}">Show ${hidden} more</button>` : ""}
+            </div>`;
+        }).join("");
+        const extras = [
+            comments && `${plural(comments, "new comment")}${mentions ? `, ${mentions} mention${mentions === 1 ? "s" : ""} you` : ""}`,
+            messages && plural(messages, "chat message"),
+        ].filter(Boolean).join(" · ");
+        return `
+        <section class="section">
+            <div class="heading-row">
+                <h2 class="heading">While you were gone <span class="muted">${esc(away)}</span></h2>
+                <button class="btn-link small" data-action="hideMissed">Dismiss</button>
+            </div>
+            ${list}
+            ${extras ? `<p class="muted small">${extras}</p>` : ""}
         </section>`;
     }
 
@@ -428,7 +484,7 @@
         let html;
         if (!state.me && !state.serverReachable) html = renderUnreachable();
         else if (state.jam && tab === "chat") html = renderTabs();
-        else html = (state.jam ? renderTabs() : "") + renderProfile() + (state.jam ? renderInJam() : renderStart());
+        else html = (state.jam ? renderTabs() : "") + (state.missed ? renderMissed() : "") + renderProfile() + (state.jam ? renderInJam() : renderStart());
         if (!state.jam || tab !== "chat") html += `<footer class="footer"><button class="btn-link small" data-action="openSettings">Extension settings</button></footer>`;
         app.innerHTML = html;
         applyPersonColors();
@@ -584,6 +640,10 @@
             case "cancelProfile":
                 editingProfile = false; profileError = ""; clearProfileDrafts(); render();
                 return;
+            case "showAllFiles":
+                showingAllFiles.add(btn.dataset.user || "");
+                render();
+                return;
             case "openCodeRef":
                 vscode.postMessage({ type: "openCodeRef", path: btn.dataset.path, from: Number(btn.dataset.from), to: Number(btn.dataset.to) });
                 return;
@@ -673,6 +733,11 @@
             saveView();
             render();
             chatInput.focus();
+        } else if (msg.type === "showJamTab") {
+            tab = "jam";
+            saveView();
+            render();
+            window.scrollTo(0, 0);
         } else if (msg.type === "chatRefused") {
             if (!chatInput.value) chatInput.value = msg.body;
             chatError.textContent = `${msg.error.charAt(0).toUpperCase()}${msg.error.slice(1)}.`;

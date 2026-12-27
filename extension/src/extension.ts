@@ -624,7 +624,19 @@ function sleep(ms: number): Promise<void> {
     return new Promise((done) => setTimeout(done, ms));
 }
 
-interface Missed { after: number; upTo: number; leftAt: number; backAt: number; changes: PersonChanges[]; people: OnlineUser[] }
+interface LogPosition { seq: number; at: number; lastChat?: number; lastComment?: number }
+interface MissedLog { left: LogPosition; upTo: number; backAt: number; changes: PersonChanges[]; people: OnlineUser[] }
+interface Missed extends MissedLog { messages: number; comments: number; mentions: number }
+
+function plural(count: number, thing: string): string {
+    return `${count} ${thing}${count === 1 ? "" : "s"}`;
+}
+
+function awayTime(ms: number): string {
+    const hours = Math.floor(ms / 3_600_000);
+    if (hours < 1) return plural(Math.floor(ms / 60_000), "minute");
+    return hours < 24 ? plural(hours, "hour") : plural(Math.floor(hours / 24), "day");
+}
 
 interface SyncSession extends vscode.Disposable {
     undo(editor: vscode.TextEditor, redo: boolean): Promise<boolean>;
@@ -653,7 +665,7 @@ interface SyncHooks {
     onCommentRefused(reason: string, body?: string): void;
     onCodeMoved(files?: Set<string>): void;
     onTreeChanged(): void;
-    onMissed(missed: Missed): void;
+    onMissed(missed: MissedLog): void;
 }
 
 // #endregion
@@ -775,13 +787,15 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
     }, HEARTBEAT_MS);
 
     let caughtUp = false;
+    let lastChat = 0;
+    let lastComment = 0;
     function markSeen(seq: number) {
         const all = context.globalState.get<Record<string, unknown>>(LOG_SEEN_KEY, {});
-        void context.globalState.update(LOG_SEEN_KEY, { ...all, [jam.jamId]: { seq, at: Date.now() } });
+        void context.globalState.update(LOG_SEEN_KEY, { ...all, [jam.jamId]: { seq, at: Date.now(), lastChat, lastComment } });
     }
 
     async function catchUp(seq: number, before: Map<string, Uint8Array>) {
-        const seen = context.globalState.get<Record<string, { seq: number; at: number }>>(LOG_SEEN_KEY, {})[jam.jamId];
+        const seen = context.globalState.get<Record<string, LogPosition>>(LOG_SEEN_KEY, {})[jam.jamId];
         if (seen && seq > seen.seq && Date.now() - seen.at >= AWAY_MS) {
             const rows: LogRow[] = [];
             const people = new Map<string, OnlineUser>();
@@ -798,7 +812,7 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             }
             if (stopped) return;
             const changes = whatChanged(rows.filter((row) => row.seq <= seq), before);
-            hooks.onMissed({ after: seen.seq, upTo: seq, leftAt: seen.at, backAt: Date.now(), changes, people: [...people.values()] });
+            hooks.onMissed({ left: seen, upTo: seq, backAt: Date.now(), changes, people: [...people.values()] });
         }
         caughtUp = true;
         markSeen(seq);
@@ -2387,11 +2401,13 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
         }
 
         if (msg.type === "chat") {
+            lastChat = Math.max(lastChat, ...msg.messages.map((message: ChatMessage) => message.id));
             hooks.onChat(msg.messages, msg.people, !!msg.history);
             return;
         }
 
         if (msg.type === "comments") {
+            lastComment = Math.max(lastComment, ...msg.comments.map((comment: CommentInfo) => comment.id));
             hooks.onComments(msg);
             return;
         }
@@ -2736,6 +2752,11 @@ class JamComments implements vscode.Disposable {
         return !!myId && comment.userId !== myId && mentionedIn(comment.body, members).has(myId);
     }
 
+    since(id: number): { comments: number; mentions: number } {
+        const fresh = [...this.comments.values()].filter((comment) => comment.id > id && comment.userId !== this.read().myId);
+        return { comments: fresh.length, mentions: fresh.filter((comment) => this.mentionsMe(comment)).length };
+    }
+
     private notifyNew() {
         const { myId, members, seen } = this.read();
         if (!members.some((member) => member.id === myId)) return;
@@ -2975,6 +2996,7 @@ interface SidebarState {
     members: Member[];
     files: Record<string, string>;
     following: string | null;
+    missed: (Missed & { away: string }) | null;
     myJams: MyJam[] | null;
     pictures: Record<string, string>;
     colors: string[];
@@ -2990,6 +3012,7 @@ interface SidebarActions {
     viewingChat(open: boolean): void;
     readChat(): void;
     openCodeRef(path: string, from: number, to: number): Promise<void>;
+    hideMissed(): void;
     manageMembers(userId?: string): Promise<void>;
     renameJam(): Promise<void>;
     deleteJam(): Promise<void>;
@@ -3017,6 +3040,7 @@ type Incoming =
     | { type: "sendChat"; body: string }
     | { type: "viewingChat"; open: boolean }
     | { type: "openCodeRef"; path: string; from: number; to: number }
+    | { type: "hideMissed" }
     | { type: "manageMembers"; userId?: string }
     | { type: "renameJam" }
     | { type: "deleteJam" }
@@ -3039,6 +3063,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
     private view: vscode.WebviewView | undefined;
     private pendingEditProfile = false;
     private pendingText = "";
+    private pendingJamTab = false;
     private ready = false;
 
     constructor(
@@ -3100,6 +3125,18 @@ class SidebarProvider implements vscode.WebviewViewProvider {
         }
     }
 
+    async revealJamTab() {
+        this.pendingJamTab = true;
+        await vscode.commands.executeCommand(`${SidebarProvider.viewId}.focus`);
+        this.flushJamTab();
+    }
+
+    private flushJamTab() {
+        if (!this.pendingJamTab || !this.ready) return;
+        this.pendingJamTab = false;
+        void this.view?.webview.postMessage({ type: "showJamTab" });
+    }
+
     async addToMessage(text: string) {
         this.pendingText = text;
         await vscode.commands.executeCommand(`${SidebarProvider.viewId}.focus`);
@@ -3121,6 +3158,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
                 this.flushEditProfile();
                 this.ready = true;
                 this.flushText();
+                this.flushJamTab();
                 void this.actions.refreshJams();
                 return;
             case "createJam": return this.actions.createJam(msg.where);
@@ -3134,6 +3172,7 @@ class SidebarProvider implements vscode.WebviewViewProvider {
             case "sendChat": return this.actions.sendChat(msg.body);
             case "viewingChat": return this.actions.viewingChat(msg.open);
             case "openCodeRef": return this.actions.openCodeRef(msg.path, msg.from, msg.to);
+            case "hideMissed": return this.actions.hideMissed();
             case "manageMembers": return this.actions.manageMembers(msg.userId);
             case "renameJam": return this.actions.renameJam();
             case "deleteJam": return this.actions.deleteJam();
@@ -3209,6 +3248,7 @@ export function activate(context: vscode.ExtensionContext) {
     let chat: ChatMessage[] = [];
     let chatPeople: Record<string, OnlineUser> = {};
     let chatOpen = false;
+    let missedOpen = false;
     let badgeCount = 0;
     const badge = vscode.window.createTreeView("jamboree.badge", { treeDataProvider: { getChildren: () => [], getTreeItem: (item: vscode.TreeItem) => item } });
     const filesChanged = new vscode.EventEmitter<undefined>();
@@ -3260,7 +3300,22 @@ export function activate(context: vscode.ExtensionContext) {
         return myRole() === "owner";
     }
 
+    function savedMissed(): Missed | undefined {
+        return current ? context.globalState.get<Record<string, Missed>>(MISSED_KEY, {})[current.jamId] : undefined;
+    }
+
+    async function showMissed() {
+        if (!savedMissed()) {
+            showInfo("jamboree: nothing to show yet. When you're gone for 10 minutes or more and friends change files, you'll see it here.");
+            return;
+        }
+        missedOpen = true;
+        changed();
+        await sidebar.revealJamTab();
+    }
+
     function sidebarState(): SidebarState {
+        const missed = missedOpen ? savedMissed() : undefined;
         return {
             me: identity ? { id: identity.userId, name: identity.name, color: identity.color, avatar: identity.avatar, picture: identity.picture, github: identity.github } : null,
             serverReachable,
@@ -3274,8 +3329,9 @@ export function activate(context: vscode.ExtensionContext) {
             members,
             files,
             following,
+            missed: missed ? { ...missed, away: awayTime(missed.backAt - missed.left.at) } : null,
             myJams,
-            pictures: picturesFor([identity?.picture, ...[...members, ...Object.values(chatPeople)].map((u) => u.picture)]),
+            pictures: picturesFor([identity?.picture, ...[...members, ...Object.values(chatPeople), ...missed?.people ?? []].map((u) => u.picture)]),
             colors: COLORS,
             emojis: EMOJIS,
         }
@@ -3295,6 +3351,10 @@ export function activate(context: vscode.ExtensionContext) {
         },
         readChat: () => readChat(),
         openCodeRef: (path, from, to) => openCodeRef(path, from, to),
+        hideMissed: () => {
+            missedOpen = false;
+            changed();
+        },
         manageMembers: (userId) => manageMembers(userId),
         renameJam: () => renameJam(),
         deleteJam: () => deleteJam(),
@@ -3527,6 +3587,7 @@ export function activate(context: vscode.ExtensionContext) {
         if (current?.jamId !== binding.jamId) {
             chat = [];
             chatPeople = {};
+            missedOpen = false;
             sidebar.showChat();
             comments.clear();
         }
@@ -3662,10 +3723,22 @@ export function activate(context: vscode.ExtensionContext) {
             onCodeMoved: (files) => { if (current === binding) comments.codeMoved(files); },
             onTreeChanged: () => { if (current === binding && connection === "connected") comments.start(); },
             onMissed: (missed) => {
+                if (current !== binding) return;
                 const changes = missed.changes.filter((person) => person.id !== me.userId);
                 if (changes.length === 0) return;
                 const all = context.globalState.get<Record<string, Missed>>(MISSED_KEY, {});
-                void context.globalState.update(MISSED_KEY, { ...all, [binding.jamId]: { ...missed, changes } });
+                const { lastChat, lastComment } = missed.left;
+                const messages = chat.filter((message) => !message.system && message.userId !== me.userId && message.id > (lastChat ?? Infinity)).length;
+                void context.globalState.update(MISSED_KEY, { ...all, [binding.jamId]: { ...missed, changes, messages, ...comments.since(lastComment ?? Infinity) } });
+                missedOpen = true;
+                changed();
+                if (sidebar.visible && !chatOpen) return;
+                const names = changes.map(({ id }) => missed.people.find((person) => person.id === id)?.name ?? "someone");
+                const who = names.length > 3 ? [...names.slice(0, 2), `${names.length - 2} others`] : names;
+                const count = new Set(changes.flatMap((person) => person.files.map((file) => file.file))).size;
+                void showInfo(`jamboree: while you were gone (${awayTime(missed.backAt - missed.left.at)}), ${new Intl.ListFormat("en").format(who)} changed ${plural(count, "file")}`, "Show").then((pick) => {
+                    if (pick) void showMissed();
+                });
             },
         });
     }
@@ -4294,6 +4367,7 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.commands.registerCommand("jamboree.leaveJam", leaveJam),
         vscode.commands.registerCommand("jamboree.followMember", followMember),
         vscode.commands.registerCommand("jamboree.sendToChat", sendToChat),
+        vscode.commands.registerCommand("jamboree.showMissed", showMissed),
         vscode.commands.registerCommand("jamboree.addComment", addComment),
         vscode.commands.registerCommand("jamboree.postComment", (reply: vscode.CommentReply) => comments.post(reply)),
         vscode.commands.registerCommand("jamboree.replyToComment", (reply: vscode.CommentReply) => comments.post(reply)),

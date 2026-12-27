@@ -15,6 +15,7 @@ export interface FileChange {
     file: string;
     path: string;
     was?: string;
+    replaced?: string;
     state: "created" | "changed" | "deleted";
     added: number;
     removed: number;
@@ -155,13 +156,14 @@ export function whatChanged(rows: LogRow[], before: Map<string, Uint8Array>): Pe
         }
     }
 
-    const gone = new Set(changes.filter(({ change }) => change.state === "deleted").map(({ change }) => change.path));
+    const gone = new Map(changes.filter(({ change }) => change.state === "deleted").map(({ change }) => [change.path, change.file]));
     const remade = new Set(changes.filter(({ change }) => change.state === "created" && gone.has(change.path)).map(({ change }) => change.path));
     const people = new Map<string, FileChange[]>();
     for (const { user, change } of changes) {
         if (remade.has(change.path)) {
             if (change.state === "deleted") continue;
             change.state = "changed";
+            change.replaced = gone.get(change.path);
         }
         people.set(user, [...(people.get(user) ?? []), change]);
     }

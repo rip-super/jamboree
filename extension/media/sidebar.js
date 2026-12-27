@@ -238,11 +238,11 @@
             const about = f.was ? `was ${f.was}` : parts.join("/");
             const label = f.state === "changed" ? "" : f.state === "created" ? "new" : "deleted";
             return `
-            <li class="missed-file" title="${esc(f.path)}">
+            <li><button class="missed-file" data-action="openMissed" data-file="${esc(f.file)}" title="${esc(f.path)}">
                 <span class="missed-name${f.state === "deleted" ? " is-deleted" : ""}">${esc(name)}</span>
                 <span class="missed-about muted small">${esc(about)}</span>
                 <span class="missed-lines small">${[label, renderLines(f.added, f.removed)].filter(Boolean).join(" ") || (f.was ? "renamed" : "updated")}</span>
-            </li>`;
+            </button></li>`;
         };
         const total = (/** @type {any} */ person, /** @type {"added" | "removed"} */ key) => person.files.reduce((/** @type {number} */ sum, /** @type {any} */ f) => sum + f[key], 0);
         const list = changes.map((/** @type {any} */ person) => {
@@ -262,7 +262,7 @@
             </div>`;
         }).join("");
         const extras = [
-            comments && `${plural(comments, "new comment")}${mentions ? `, ${mentions} mention${mentions === 1 ? "s" : ""} you` : ""}`,
+            comments && `${plural(comments, "new comment")}${mentions ? `, <button class="btn-link small" data-action="openMentions">${mentions} mention${mentions === 1 ? "s" : ""} you</button>` : ""}`,
             messages && plural(messages, "chat message"),
         ].filter(Boolean).join(" · ");
         return `
@@ -643,6 +643,9 @@
             case "showAllFiles":
                 showingAllFiles.add(btn.dataset.user || "");
                 render();
+                return;
+            case "openMissed":
+                vscode.postMessage({ type: "openMissed", file: btn.dataset.file });
                 return;
             case "openCodeRef":
                 vscode.postMessage({ type: "openCodeRef", path: btn.dataset.path, from: Number(btn.dataset.from), to: Number(btn.dataset.to) });

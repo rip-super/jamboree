@@ -37,6 +37,7 @@ const CHAT_READ_KEY = "jamboree.chatRead";
 const COMMENTS_SEEN_KEY = "jamboree.commentsSeen";
 const LOG_SEEN_KEY = "jamboree.logSeen";
 const MISSED_KEY = "jamboree.missed";
+const OLD_SCHEME = "jamboree-old";
 
 const SNAPSHOT_SIZE_LIMIT = 2 * 1024 * 1024;
 const SNAPSHOT_SETTLE_MS = 1500;
@@ -645,6 +646,7 @@ interface SyncSession extends vscode.Disposable {
     pathOf(uri: vscode.Uri): string | null;
     comment(change: object): boolean;
     canComment(uri: vscode.Uri): boolean;
+    uriOf(file: string): vscode.Uri | null;
     anchorAt(uri: vscode.Uri, range: vscode.Range): CommentAnchor & { quote: string; unique: boolean } | null;
     placeOf(thread: CommentThreadInfo): CommentPlace | "syncing" | null;
 }
@@ -2531,6 +2533,10 @@ function startSync(folder: vscode.WorkspaceFolder, jam: JamBinding, context: vsc
             const path = relPath(uri);
             return !!path && entryAt(path)?.kind === "live";
         },
+        uriOf(file) {
+            const path = pathOfId.get(file);
+            return path && isOurs(path, file) ? jamUri(path) : null;
+        },
         anchorAt,
         placeOf,
         dispose() {
@@ -2757,6 +2763,17 @@ class JamComments implements vscode.Disposable {
         return { comments: fresh.length, mentions: fresh.filter((comment) => this.mentionsMe(comment)).length };
     }
 
+    async openMentionsSince(id: number) {
+        const mentions = [...this.comments.values()].filter((comment) => comment.id > id && this.mentionsMe(comment));
+        if (mentions.length > 0) await this.openMentions(mentions);
+        else showInfo("jamboree: those comments were deleted");
+    }
+
+    private async openMentions(mentions: CommentInfo[]) {
+        if (mentions.length === 1) await this.reveal(mentions[0]);
+        else await vscode.commands.executeCommand("workbench.action.focusCommentsPanel");
+    }
+
     private notifyNew() {
         const { myId, members, seen } = this.read();
         if (!members.some((member) => member.id === myId)) return;
@@ -2770,13 +2787,13 @@ class JamComments implements vscode.Disposable {
         if (mentions.length === 0) return;
         if (mentions.length > 1) {
             const pick = await showInfo(`jamboree: ${mentions.length} comments mention you`, "Show");
-            if (pick) await vscode.commands.executeCommand("workbench.action.focusCommentsPanel");
+            if (pick) await this.openMentions(mentions);
             return;
         }
         const [comment] = mentions;
         const text = comment.body.replace(/\s+/g, " ");
         const pick = await showInfo(`jamboree: ${this.personOf(comment)?.name ?? "someone"} mentioned you: ${text.length > 120 ? `${text.slice(0, 120)}...` : text}`, "Show");
-        if (pick) await this.reveal(comment);
+        if (pick) await this.openMentions(mentions);
     }
 
     private async reveal(comment: CommentInfo) {
@@ -3013,6 +3030,8 @@ interface SidebarActions {
     readChat(): void;
     openCodeRef(path: string, from: number, to: number): Promise<void>;
     hideMissed(): void;
+    openMissed(file: string): Promise<void>;
+    openMentions(): Promise<void>;
     manageMembers(userId?: string): Promise<void>;
     renameJam(): Promise<void>;
     deleteJam(): Promise<void>;
@@ -3041,6 +3060,8 @@ type Incoming =
     | { type: "viewingChat"; open: boolean }
     | { type: "openCodeRef"; path: string; from: number; to: number }
     | { type: "hideMissed" }
+    | { type: "openMissed"; file: string }
+    | { type: "openMentions" }
     | { type: "manageMembers"; userId?: string }
     | { type: "renameJam" }
     | { type: "deleteJam" }
@@ -3173,6 +3194,8 @@ class SidebarProvider implements vscode.WebviewViewProvider {
             case "viewingChat": return this.actions.viewingChat(msg.open);
             case "openCodeRef": return this.actions.openCodeRef(msg.path, msg.from, msg.to);
             case "hideMissed": return this.actions.hideMissed();
+            case "openMissed": return this.actions.openMissed(msg.file);
+            case "openMentions": return this.actions.openMentions();
             case "manageMembers": return this.actions.manageMembers(msg.userId);
             case "renameJam": return this.actions.renameJam();
             case "deleteJam": return this.actions.deleteJam();
@@ -3314,6 +3337,46 @@ export function activate(context: vscode.ExtensionContext) {
         await sidebar.revealJamTab();
     }
 
+    async function readOldText(uri: vscode.Uri): Promise<string> {
+        const query = new URLSearchParams(uri.query);
+        const file = query.get("file") ?? "";
+        const seq = Number(query.get("seq"));
+        if (!FILE_ID.test(file) || !Number.isSafeInteger(seq)) throw new Error("that isn't an old version of a file");
+        const res = await api("GET", `/jams/${encodeURIComponent(query.get("jam") ?? "")}/files/${file}/replay?seq=${seq}`);
+        if (!res.ok) throw new Error(await refusal(res));
+        return (await res.json() as { text: string }).text;
+    }
+
+    async function openMissed(file: string) {
+        const missed = savedMissed();
+        const changes = missed?.changes.flatMap((person) => person.files).filter((change) => change.file === file) ?? [];
+        if (!current || !missed || changes.length === 0) return;
+        const { path, was, replaced } = changes[0];
+        if (!session) {
+            showInfo("jamboree: you're offline, so you can't see what changed right now");
+            return;
+        }
+        const now = session.uriOf(file);
+        const isDeleted = changes[0].state === "deleted";
+        if (!now && !isDeleted) {
+            showInfo(`jamboree: ${path} isn't in this jam anymore`);
+            return;
+        }
+        try {
+            if (now && (changes.some((change) => change.state === "created") || !session.canComment(now))) {
+                await vscode.commands.executeCommand("vscode.open", now);
+                return;
+            }
+            const query = new URLSearchParams({ jam: current.jamId, file: replaced ?? file, seq: String(missed.left.seq) });
+            const old = await vscode.workspace.openTextDocument(vscode.Uri.from({ scheme: OLD_SCHEME, path: `/${was ?? path}`, query: query.toString() }));
+            if (now) await vscode.commands.executeCommand("vscode.diff", old.uri, now, `${path.split("/").pop()} (before you left ↔ now)`);
+            else if (old.getText()) await vscode.window.showTextDocument(old);
+            else showInfo(`jamboree: there's no old text to show for ${path}`);
+        } catch {
+            showError(`jamboree: couldn't open ${path}`);
+        }
+    }
+
     function sidebarState(): SidebarState {
         const missed = missedOpen ? savedMissed() : undefined;
         return {
@@ -3354,6 +3417,11 @@ export function activate(context: vscode.ExtensionContext) {
         hideMissed: () => {
             missedOpen = false;
             changed();
+        },
+        openMissed: (file) => openMissed(file),
+        openMentions: async () => {
+            const missed = savedMissed();
+            if (missed) await comments.openMentionsSince(missed.left.lastComment ?? Infinity);
         },
         manageMembers: (userId) => manageMembers(userId),
         renameJam: () => renameJam(),
@@ -4329,6 +4397,7 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.languages.registerCompletionItemProvider({ scheme: "comment" }, {
             provideCompletionItems: (document, position) => comments.completeMention(document, position),
         }, "@"),
+        vscode.workspace.registerTextDocumentContentProvider(OLD_SCHEME, { provideTextDocumentContent: readOldText }),
         vscode.window.registerFileDecorationProvider({ onDidChangeFileDecorations: filesChanged.event, provideFileDecoration: whoIsIn }),
         { dispose: () => clearInterval(pollJams) },
         vscode.window.registerWebviewViewProvider(SidebarProvider.viewId, sidebar),

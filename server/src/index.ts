@@ -920,7 +920,7 @@ function saveRoom(jamId: string, room: JamRoom) {
         if (!file.dirty) continue;
         const state = Buffer.from(currentState(file));
         upsertLive.run(jamId, fileId, state, file.seq, Date.now());
-        if (file.sinceCheckpoint >= 100) {
+        if (file.sinceCheckpoint >= 1000) {
             insertCheckpoint.run(jamId, fileId, file.seq, state, Date.now());
             file.sinceCheckpoint = 0;
         }
@@ -2035,9 +2035,8 @@ function handleMessage(msg: any, raw: unknown, ws: WSContext) {
         live.pending.push(update);
         live.dirty = true;
         live.sinceCheckpoint++;
-        const { from, to } = Y.parseUpdateMeta(update);
+        const { from } = Y.parseUpdateMeta(update);
         logEvent(jamId, msg.id, me.id, "update", Buffer.from(update), {
-            meta: { from: Object.fromEntries(from), to: Object.fromEntries(to) },
             clientId: from.size === 1 ? [...from.keys()][0] : null,
             source: EDIT_SOURCES.has(msg.source) ? msg.source : "tool",
             path: file.path,
